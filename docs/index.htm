@@ -29,7 +29,7 @@
 <script>
 // Monte Carlo in 3D: random dots rain down, and the ones that land inside
 // invisible solid letters light up as stars. Drag (or use the arrow keys) to look
-// around; click, tap or press space to knock the word down and start again.
+// around; click, tap or press space to open a black hole that swallows the word.
 const DOTS_PER_SECOND = 1500;
 const AIMED = 0.8;         // share of dots aimed at the space around the word
 const MAX_SETTLED = 6000;
@@ -61,7 +61,8 @@ const POLE = [0.46, 0.84, 0.29];
 // The word is centred on the origin: x to the right, y down, z away from the viewer.
 let W, H, dpr, word, radius, camera, reach;
 let settled, taken;                    // dots inside the letters, and a grid to keep them apart
-let falling = [], debris = [], fresh = [];
+let falling = [], fresh = [];
+let hole = null;                       // the black hole, while there is one
 let yaw = 0.22, pitch = 0.1, yawSpeed = 0, pitchSpeed = 0;
 let drag = null, owed = 0, last = 0, dirty = true;
 let awake = false, touched = 0;
@@ -90,7 +91,7 @@ function setup() {
   camera = Math.max(W, H) * 1.5;
   reach = Math.max(W * 0.6, word.w * 0.6);
 
-  falling = []; debris = [];
+  falling = []; hole = null;
   restart();
 }
 
@@ -138,6 +139,7 @@ function settle(p) {
 }
 
 function rain(dt) {
+  if (hole) return swallow(dt);
   // Ease off to a drizzle as the word fills up.
   if (!resting()) owed += DOTS_PER_SECOND * Math.max(0.06, 1 - settled.length / MAX_SETTLED) * dt;
   for (; owed >= 1; owed--) {
@@ -152,13 +154,6 @@ function rain(dt) {
     return false;
   });
   fresh = fresh.filter(d => (d.age += dt) < 1.5);
-  debris = debris.filter(d => {
-    d.vy += H * 2.2 * dt;
-    d.x += d.vx * dt;
-    d.y += d.vy * dt;
-    d.z += d.vz * dt;
-    return d.y < H;
-  });
 }
 
 function turn(dt) {
@@ -180,7 +175,7 @@ function look(dYaw, dPitch) {
 
 // ---- Drawing: every dot is a point of light, blurred the way a lens would. ----
 
-const TURN = 'uniform mat3 turn;';
+const TURN = 'uniform mat3 turn; uniform vec3 lens;';   // lens: where light is bent, and how much
 const POINT_VS = `
   attribute vec3 at; attribute vec4 glow;            // glow: colour, brightness
   ${TURN} uniform vec2 half_; uniform float camera, blur, sky, range;
@@ -188,7 +183,13 @@ const POINT_VS = `
   void main() {
     vec3 p = turn * at;
     float w = sky > 0.0 ? p.z : (camera + p.z) / camera;
-    gl_Position = vec4(p.xy * vec2(1.0, -1.0) * (sky > 0.0 ? sky : 1.0) / half_, 0.0, w);
+    vec2 on = p.xy * (sky > 0.0 ? sky : 1.0);
+    if (sky > 0.0 && w > 0.0 && lens.z > 0.0) {        // a black hole pushes the stars behind it outwards
+      vec2 d = on / w - lens.xy;
+      float b = max(length(d), 0.01);
+      on = (lens.xy + d / b * (b + sqrt(b * b + 4.0 * lens.z)) * 0.5) * w;
+    }
+    gl_Position = vec4(on * vec2(1.0, -1.0) / half_, 0.0, w);
     float power = glow.a;
     if (sky == 0.0) power *= mix(0.3, 1.6, clamp(0.5 - p.z / range, 0.0, 1.0));   // nearer is brighter
     spread = sky > 0.0 ? blur : blur / max(w, 0.2);
@@ -206,14 +207,14 @@ const POINT_FS = `
   }`;
 const HAZE_VS = `
   attribute vec3 at; attribute vec4 glow;
-  ${TURN} uniform vec2 half_; uniform float camera, blur;
+  ${TURN} uniform vec2 half_; uniform float camera, blur, fade;
   varying vec3 light;
   void main() {
     vec3 p = turn * at;
     float w = (camera + p.z) / camera;
     gl_Position = vec4(p.xy * vec2(1.0, -1.0) / half_, 0.0, w);
     gl_PointSize = blur / max(w, 0.2);
-    light = glow.rgb * glow.a;
+    light = glow.rgb * glow.a * fade;
   }`;
 const NOISE = `
   float hash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }`;
@@ -255,8 +256,30 @@ const SKY_FS = `
   precision highp float;
   varying vec2 uv; ${TURN} uniform vec2 half_; uniform float sky; uniform samplerCube galaxy; ${NOISE}
   void main() {
-    vec3 c = textureCube(galaxy, vec3(uv * vec2(1.0, -1.0) * half_ / sky, 1.0) * turn).rgb;
+    vec2 on = uv * vec2(1.0, -1.0) * half_, d = on - lens.xy;
+    on -= lens.z * d / max(dot(d, d), 0.1 * lens.z + 1.0);
+    vec3 c = textureCube(galaxy, vec3(on / sky, 1.0) * turn).rgb;
     gl_FragColor = vec4(c * c + (hash(gl_FragCoord.xyx) - 0.5) / 255.0, 1.0);
+  }`;
+
+// The black hole: its shadow, the thin ring of light around it, and the glowing disc.
+const HOLE_FS = `
+  precision highp float;
+  varying vec2 uv; uniform vec2 half_; uniform vec3 centre, axis; uniform float glow;   // centre.z: radius
+  void main() {
+    vec2 q = (uv * vec2(1.0, -1.0) * half_ - centre.xy) / centre.z;
+    float r = length(q);
+    if (r > 9.0) discard;
+    float tilt = abs(axis.z) < 0.08 ? (axis.z < 0.0 ? -0.08 : 0.08) : axis.z;
+    vec3 p = vec3(q, -dot(axis.xy, q) / tilt);         // the point of the disc behind this pixel
+    float out_ = length(p);
+    float disc = smoothstep(1.5, 2.1, out_) * exp(-(out_ - 2.0) * 0.95) * (0.93 + 0.07 * sin(out_ * 9.0 + 3.0 * sin(out_ * 3.1)));
+    disc *= 1.0 - 0.6 * cross(axis, p).z / out_;       // brighter where it turns towards us
+    float shadow = 1.0 - smoothstep(0.96, 1.03, r);
+    if (p.z > 0.0) disc *= 1.0 - shadow;
+    float ring = exp(-pow((r - 1.07) / 0.045, 2.0)) * 1.3 + exp(-pow((r - 1.36) / 0.17, 2.0)) * 0.4;
+    vec3 c = vec3(1.0, 0.70, 0.42) * disc * 1.1 + vec3(1.0, 0.86, 0.68) * ring;
+    gl_FragColor = vec4(1.0 - exp(-c * glow * 1.5), shadow);
   }`;
 
 function program(vs, fs) {
@@ -276,15 +299,16 @@ function program(vs, fs) {
   return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
 }
 
-let points, haze, skyView, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+let points, haze, skyView, holeView, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
-const live = new Float32Array(7 * 12000);
+const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
 
 function prepare() {
   points = program(POINT_VS, POINT_FS);
   haze = program(HAZE_VS, HAZE_FS);
   skyView = program(FULL_VS, SKY_FS);
+  holeView = program(FULL_VS, HOLE_FS);
   [corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer] = Array.from({ length: 5 }, () => gl.createBuffer());
   for (const [buffer, count] of [[wordBuffer, MAX_SETTLED], [hazeBuffer, Math.ceil(MAX_SETTLED / PUFF_EVERY)]]) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -360,12 +384,19 @@ function store() {
 function draw() {
   store();
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const turning = [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
+  const turning = view();
+  let lens = [0, 0, 0], centre;
+  if (hole && hole.size > 0.5) {
+    const at = see(turning, hole.at), w = Math.max(0.2, (camera + at[2]) / camera);
+    centre = [at[0] / w, at[1] / w, hole.size / w];
+    lens = [centre[0], centre[1], (centre[2] * 1.9) ** 2];
+  }
   const focal = Math.max(W, H) * 0.8;
   const use = ({ p, u }, values) => {
     gl.useProgram(p);
     gl.uniformMatrix3fv(u('turn'), false, turning);
     gl.uniform2f(u('half_'), W / 2, H / 2);
+    gl.uniform3fv(u('lens'), lens);
     for (const name in values) gl.uniform1f(u(name), values[name]);
   };
 
@@ -380,29 +411,60 @@ function draw() {
   gl.drawArrays(gl.POINTS, 0, SKY_STARS);
 
   // A faint haze around the word, like the gas around a young cluster.
-  use(haze, { camera, blur: word.h * 0.42 * dpr });
+  use(haze, { camera, blur: word.h * 0.42 * dpr, fade: hole ? Math.max(0, 1 - hole.age / 1.2) : 1 });
   attach(hazeBuffer);
-  gl.drawArrays(gl.POINTS, 0, Math.ceil(stored / PUFF_EVERY));
+  gl.drawArrays(gl.POINTS, 0, hole ? hole.puffs : Math.ceil(stored / PUFF_EVERY));
 
   const range = Math.abs(sy * cp) * word.w + Math.abs(cy * cp) * word.d + Math.abs(sp) * word.h;
-  use(points, { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, camera, range });
+  const dots = { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, camera, range };
+  use(points, dots);
   attach(wordBuffer);
   gl.drawArrays(gl.POINTS, 0, stored);
 
   let n = 0;
   const add = (d, c, light) => {
-    if (n >= 12000) return;
+    if (n >= 24000) return;
     const i = 7 * n++;
     live[i] = d.x; live[i + 1] = d.y; live[i + 2] = d.z;
     live[i + 3] = c[0]; live[i + 4] = c[1]; live[i + 5] = c[2]; live[i + 6] = light;
   };
+  const flush = () => {
+    if (!n) return;
+    attach(liveBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, live.subarray(0, 7 * n), gl.DYNAMIC_DRAW);
+    gl.drawArrays(gl.POINTS, 0, n);
+    n = 0;
+  };
   for (const d of falling) add(d, STARLIGHT[0], RAIN_LIGHT);
   for (const d of fresh) add(d, d.color, d.light * 2 * Math.exp(-3 * d.age));   // a flare as it lands
-  for (const d of debris) add(d, d.color, d.light);
-  if (!n) return;
-  attach(liveBuffer);
-  gl.bufferData(gl.ARRAY_BUFFER, live.subarray(0, 7 * n), gl.DYNAMIC_DRAW);
-  gl.drawArrays(gl.POINTS, 0, n);
+  if (!hole) return flush();
+
+  // Dots behind the hole first, then the hole itself, then the dots in front of it.
+  const depth = [turning[2], turning[5], turning[8]], middle = dot3(depth, hole.at), front = [];
+  const place = (p, c, light) => {
+    if (depth[0] * p.x + depth[1] * p.y + depth[2] * p.z > middle) add(p, c, light);
+    else front.push([p, c, light]);
+  };
+  for (const d of hole.doomed) {
+    const p = orbit(d, hole.age), heat = Math.min(1, 2.5 * hole.size / p.distance) ** 2;
+    const c = [1, 0.72, 0.42].map((hot, i) => d.color[i] + (hot - d.color[i]) * heat);
+    const light = d.light * (1 + heat);
+    place(p, c, light);
+    if (p.p > 0.5) for (let i = 1; i < 4; i++) place(orbit(d, hole.age - i * 0.007), c, light * 0.5 / i);   // a short trail
+  }
+  flush();
+  if (centre) {
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    use(holeView, { glow: hole.glow });
+    gl.uniform3fv(holeView.u('centre'), centre);
+    gl.uniform3fv(holeView.u('axis'), see(turning, hole.up));
+    attach(corners, 2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.blendFunc(gl.ONE, gl.ONE);
+  }
+  for (const f of front) add(...f);
+  use(points, dots);
+  flush();
 }
 
 const resting = () => performance.now() - touched > REST_AFTER * 1000;
@@ -411,7 +473,7 @@ const resting = () => performance.now() - touched > REST_AFTER * 1000;
 // turned, at half that rate otherwise, and not at all once the page is resting.
 function frame(now) {
   const spinning = Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01;
-  const busy = drag || spinning || debris.length;
+  const busy = drag || spinning || hole;
   if (now - last < 1000 / (busy ? 60 : 30) - 3) return void requestAnimationFrame(frame);
   const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
   last = now;
@@ -431,12 +493,58 @@ function wake() {
   requestAnimationFrame(frame);
 }
 
-// Knock the word down, then let it rain again.
-function scatter() {
-  if (!still.matches) for (const d of settled) debris.push({
-    ...d, vx: spread(W * 0.4), vy: -Math.random() * H * 0.6, vz: spread(W * 0.4),
+// The rotation that takes the word to what the viewer sees, column by column.
+function view() {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  return [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
+}
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const see = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2]);
+const unsee = (m, p) => [0, 3, 6].map(i => m[i] * p[0] + m[i + 1] * p[1] + m[i + 2] * p[2]);
+
+// Open a black hole at this point of the screen, and send every dot towards it.
+function collapse(x, y) {
+  if (still.matches) return restart();
+  if (hole) return;
+  const m = view(), at = unsee(m, [x - W / 2, y - H / 2, 0]);
+  // The dots swirl in a disc, tilted so that we see it from slightly above.
+  const axis = [0.24, 0.88, 0.41], n = Math.hypot(...axis), l = Math.hypot(axis[0], axis[1]);
+  const up = unsee(m, axis.map(v => v / n));
+  const u = unsee(m, [axis[1] / l, -axis[0] / l, 0]);
+  const v = [up[1] * u[2] - up[2] * u[1], up[2] * u[0] - up[0] * u[2], up[0] * u[1] - up[1] * u[0]];
+  const doomed = [...settled, ...falling.map(d => ({ ...d, color: STARLIGHT[0], light: RAIN_LIGHT }))].map(d => {
+    const from = [d.x - at[0], d.y - at[1], d.z - at[2]], a = dot3(from, u), b = dot3(from, v);
+    const far = Math.min(1.3, Math.hypot(...from) / word.w);
+    return { color: d.color, light: d.light, out: Math.hypot(a, b), angle: Math.atan2(b, a), lift: dot3(from, up),
+             wait: 0.1 + Math.random() * 0.3, time: 1.1 + 1.5 * far + Math.random() * 0.4 };
   });
+  hole = { at, u, v, up, doomed, total: doomed.length, age: 0, closing: 0, size: 0, puffs: Math.ceil(stored / PUFF_EVERY) };
+  falling = [];
   restart();
+}
+
+// Where a dot is on its way in: falling ever faster, and circling faster the closer it gets.
+function orbit(d, age) {
+  const p = Math.max(0, Math.min(1, (age - d.wait) / d.time)), left = Math.max(1e-4, 1 - p * p);
+  const out = d.out * Math.pow(left, 2 / 3), angle = d.angle - 2 * Math.log(left), lift = d.lift * Math.pow(left, 1.4);
+  const a = Math.cos(angle) * out, b = Math.sin(angle) * out, { at, u, v, up } = hole;
+  return { x: at[0] + a * u[0] + b * v[0] + lift * up[0], y: at[1] + a * u[1] + b * v[1] + lift * up[1],
+           z: at[2] + a * u[2] + b * v[2] + lift * up[2], distance: Math.hypot(out, lift), p };
+}
+
+function swallow(dt) {
+  hole.age += dt;
+  hole.doomed = hole.doomed.filter(d => {
+    const { distance, p } = orbit(d, hole.age);
+    return p < 1 && distance > hole.size * 0.9;
+  });
+  if (!hole.doomed.length && !hole.closing) hole.closing = hole.age;
+  const open = 1 - Math.pow(1 - Math.min(1, hole.age / 0.7), 3);
+  const shut = hole.closing ? Math.max(0, 1 - (hole.age - hole.closing) / 0.5) : 1;
+  const eaten = 1 - hole.doomed.length / Math.max(1, hole.total);
+  hole.size = word.h * 0.17 * (0.75 + 0.45 * eaten) * open * shut * (2 - shut);
+  hole.glow = Math.min(1, hole.age / 1.2) * (0.35 + 0.65 * Math.min(1, eaten * 3));
+  if (!shut) hole = null;
 }
 
 canvas.addEventListener('pointerdown', e => {
@@ -464,7 +572,7 @@ function release(e) {
   if (still.matches || e.timeStamp - drag.at > 80) yawSpeed = pitchSpeed = 0;
   drag = null;
   canvas.classList.remove('dragging');
-  if (clicked && e.type === 'pointerup') scatter();
+  if (clicked && e.type === 'pointerup') collapse(e.clientX, e.clientY);
 }
 canvas.addEventListener('pointerup', release);
 canvas.addEventListener('pointercancel', release);
@@ -473,7 +581,7 @@ const ARROWS = { ArrowLeft: [0.12, 0], ArrowRight: [-0.12, 0], ArrowUp: [0, -0.1
 addEventListener('keydown', e => {
   if (e.target !== document.body || e.ctrlKey || e.metaKey || e.altKey) return;
   if (ARROWS[e.key]) look(...ARROWS[e.key]);
-  else if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) scatter();
+  else if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) collapse(W / 2, H / 2);
   else return;
   e.preventDefault();
 });
