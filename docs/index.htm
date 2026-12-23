@@ -1,1 +1,490 @@
-hello
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carlo</title>
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23ffc46b'/%3E%3C/svg%3E">
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #020308; }
+  h1 { height: 100%; margin: 0; display: grid; place-items: center; }
+  h1 svg { width: 84vw; fill: #ffe3b8; }
+  canvas { display: none; }
+  /* Without WebGL or scripts, the plain name above is shown instead. */
+  .live canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: pinch-zoom; }
+  .live canvas.dragging { cursor: grabbing; }
+  .live h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+</head>
+<body>
+<!-- Letter shapes: Righteous by Astigmatic, SIL Open Font License -->
+<h1><svg role="img" aria-label="Carlo" viewBox="55 -1497 4934 1528"><path d="M1278 -147Q1178 -61 1054 -15Q930 31 797 31Q695 31 600 4Q506 -22 424 -70Q341 -119 273 -187Q205 -255 156 -338Q108 -420 82 -514Q55 -609 55 -711Q55 -813 82 -908Q108 -1003 156 -1086Q205 -1168 273 -1236Q341 -1304 424 -1352Q506 -1401 600 -1428Q695 -1454 797 -1454Q930 -1454 1054 -1408Q1178 -1363 1278 -1276L1126 -1026Q1063 -1094 977 -1130Q891 -1167 797 -1167Q702 -1167 619 -1131Q536 -1095 474 -1034Q412 -972 376 -888Q340 -805 340 -711Q340 -617 376 -534Q412 -452 474 -390Q536 -328 619 -292Q702 -256 797 -256Q891 -256 977 -292Q1063 -329 1126 -397ZM2415 0H2349L2243 -147Q2204 -112 2160 -82Q2117 -51 2069 -28Q2021 -6 1970 7Q1920 20 1868 20Q1755 20 1656 -18Q1556 -56 1482 -128Q1407 -201 1364 -306Q1321 -411 1321 -545Q1321 -670 1364 -774Q1407 -879 1482 -954Q1556 -1029 1656 -1070Q1755 -1112 1868 -1112Q1920 -1112 1971 -1099Q2022 -1086 2070 -1063Q2118 -1040 2162 -1009Q2205 -978 2243 -942L2349 -1069H2415ZM2140 -545Q2140 -601 2118 -654Q2097 -706 2060 -746Q2023 -787 1974 -812Q1924 -836 1868 -836Q1812 -836 1762 -817Q1713 -798 1676 -761Q1640 -724 1619 -670Q1598 -615 1598 -545Q1598 -475 1619 -420Q1640 -366 1676 -329Q1713 -292 1762 -273Q1812 -254 1868 -254Q1924 -254 1974 -278Q2023 -303 2060 -344Q2097 -384 2118 -436Q2140 -489 2140 -545ZM2896 0H2623V-1071H2689L2779 -944Q2845 -1004 2929 -1036Q3013 -1069 3103 -1069H3344V-797H3103Q3060 -797 3022 -781Q2984 -765 2956 -737Q2928 -709 2912 -671Q2896 -633 2896 -590ZM3746 0H3471V-1497H3746ZM4989 -545Q4989 -425 4946 -322Q4903 -218 4829 -142Q4755 -67 4656 -24Q4556 20 4442 20Q4329 20 4230 -24Q4130 -67 4056 -142Q3981 -218 3938 -322Q3895 -425 3895 -545Q3895 -667 3938 -771Q3981 -875 4056 -950Q4130 -1026 4230 -1069Q4329 -1112 4442 -1112Q4556 -1112 4656 -1072Q4755 -1031 4829 -956Q4903 -882 4946 -778Q4989 -673 4989 -545ZM4714 -545Q4714 -611 4692 -664Q4671 -718 4634 -756Q4597 -795 4548 -816Q4498 -836 4442 -836Q4386 -836 4336 -816Q4287 -795 4250 -756Q4214 -718 4193 -664Q4172 -611 4172 -545Q4172 -483 4193 -430Q4214 -377 4250 -338Q4287 -299 4336 -276Q4386 -254 4442 -254Q4498 -254 4548 -275Q4597 -296 4634 -334Q4671 -372 4692 -426Q4714 -480 4714 -545Z"/></svg></h1>
+<canvas aria-hidden="true"></canvas>
+<script>
+// Monte Carlo in 3D: random dots rain down, and the ones that land inside
+// invisible solid letters light up as stars. Drag (or use the arrow keys) to look
+// around; click, tap or press space to knock the word down and start again.
+const DOTS_PER_SECOND = 1500;
+const AIMED = 0.8;         // share of dots aimed at the space around the word
+const MAX_SETTLED = 6000;
+const THICKNESS = 0.2;     // depth of the letters, relative to their height
+const RAIN_LIGHT = 0.2;    // brightness of the falling dots
+const SKY_STARS = 45000;   // all around the viewer; about 1 in 15 is in view
+const REST_AFTER = 60;     // seconds without input before the page stops drawing altogether
+
+const canvas = document.querySelector('canvas');
+const gl = canvas.getContext('webgl', { alpha: false, antialias: false });
+const svg = document.querySelector('svg');
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+
+// Star colours, from hot to cool, with how common each one is.
+const STARLIGHT = [
+  [0.62, 0.74, 1.00, 0.30], [0.80, 0.87, 1.00, 0.28], [1.00, 0.97, 0.92, 0.18],
+  [1.00, 0.84, 0.62, 0.15], [1.00, 0.64, 0.38, 0.09]];
+function starlight() {
+  let u = Math.random();
+  return STARLIGHT.find(c => (u -= c[3]) < 0) || STARLIGHT[1];
+}
+// As in a real sky: most stars are faint, and very few are bright.
+const magnitude = (faintest, brightest, slope) =>
+  Math.min(brightest, faintest * Math.pow(1 - Math.random(), -1 / slope));
+
+// The Milky Way runs along the plane at right angles to this direction.
+const POLE = [0.46, 0.84, 0.29];
+
+// The word is centred on the origin: x to the right, y down, z away from the viewer.
+let W, H, dpr, word, radius, camera, reach;
+let settled, taken;                    // dots inside the letters, and a grid to keep them apart
+let falling = [], debris = [], fresh = [];
+let yaw = 0.22, pitch = 0.1, yawSpeed = 0, pitchSpeed = 0;
+let drag = null, owed = 0, last = 0, dirty = true;
+let awake = false, touched = 0;
+
+function setup() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = Math.max(1, innerWidth);
+  H = Math.max(1, innerHeight);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+
+  // Draw the word off screen, as large as fits, and keep its pixels as the mask.
+  const box = svg.viewBox.baseVal;
+  const scale = Math.min(W * 0.64 / box.width, H * 0.44 / box.height);
+  const w = Math.max(1, Math.ceil(box.width * scale)), h = Math.max(1, Math.ceil(box.height * scale));
+  const off = document.createElement('canvas');
+  off.width = w;
+  off.height = h;
+  const o = off.getContext('2d', { willReadFrequently: true });
+  o.scale(scale, scale);
+  o.translate(-box.x, -box.y);
+  o.fill(new Path2D(svg.querySelector('path').getAttribute('d')));
+  word = { w, h, d: h * THICKNESS, pixels: o.getImageData(0, 0, w, h).data };
+
+  radius = Math.max(0.9, h / 150);
+  camera = Math.max(W, H) * 1.5;
+  reach = Math.max(W * 0.6, word.w * 0.6);
+
+  falling = []; debris = [];
+  restart();
+}
+
+function restart() {
+  settled = [];
+  fresh = [];
+  taken = new Map();
+  stored = 0;
+  dirty = true;
+  if (still.matches) for (let i = 0; i < 40000; i++) {
+    const p = around();
+    if (inside(p)) settle(p);
+  }
+  wake();
+}
+
+const spread = size => (Math.random() - 0.5) * size;
+
+const around = () => ({ x: spread(word.w * 1.05), y: spread(word.h * 1.15), z: spread(word.d * 1.3) });
+
+function anywhere() {
+  const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * reach;
+  return { x: Math.cos(a) * r, y: spread(H * 1.2), z: Math.sin(a) * r };
+}
+
+function inside({ x, y, z }) {
+  const px = Math.floor(x + word.w / 2), py = Math.floor(y + word.h / 2);
+  return Math.abs(z) < word.d / 2 && px >= 0 && py >= 0 && px < word.w && py < word.h &&
+    word.pixels[(py * word.w + px) * 4 + 3] > 127;
+}
+
+// Keep a dot unless it would touch an earlier one.
+function settle(p) {
+  if (settled.length >= MAX_SETTLED) return;
+  const gap = radius * 2;
+  const cx = Math.floor(p.x / gap), cy = Math.floor(p.y / gap), cz = Math.floor(p.z / gap);
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++)
+    for (const d of taken.get(`${cx + i},${cy + j},${cz + k}`) || [])
+      if (Math.hypot(d.x - p.x, d.y - p.y, d.z - p.z) < gap) return;
+  const key = `${cx},${cy},${cz}`;
+  if (!taken.has(key)) taken.set(key, []);
+  taken.get(key).push(p);
+  settled.push(Object.assign(p, { color: starlight(), light: magnitude(0.45, 14, 1.5), age: 0 }));
+  if (!still.matches) fresh.push(p);
+}
+
+function rain(dt) {
+  // Ease off to a drizzle as the word fills up.
+  if (!resting()) owed += DOTS_PER_SECOND * Math.max(0.06, 1 - settled.length / MAX_SETTLED) * dt;
+  for (; owed >= 1; owed--) {
+    const p = Math.random() < AIMED ? around() : anywhere();
+    falling.push({ x: p.x, z: p.z, target: p.y, y: -H * (0.85 + Math.random() * 0.25), v: H * (0.9 + Math.random() * 0.5) });
+  }
+  falling = falling.filter(d => {
+    d.y += d.v * dt;
+    if (d.y < d.target) return true;
+    const p = { x: d.x, y: d.target, z: d.z };
+    if (inside(p)) settle(p);
+    return false;
+  });
+  fresh = fresh.filter(d => (d.age += dt) < 1.5);
+  debris = debris.filter(d => {
+    d.vy += H * 2.2 * dt;
+    d.x += d.vx * dt;
+    d.y += d.vy * dt;
+    d.z += d.vz * dt;
+    return d.y < H;
+  });
+}
+
+function turn(dt) {
+  if (drag) return;
+  if (Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01) {
+    look(yawSpeed * dt, pitchSpeed * dt);
+    const slow = Math.exp(-2.5 * dt);
+    yawSpeed *= slow;
+    pitchSpeed *= slow;
+  }
+}
+
+function look(dYaw, dPitch) {
+  yaw += dYaw;
+  pitch = Math.max(-1.3, Math.min(1.3, pitch + dPitch));
+  dirty = true;
+  wake();
+}
+
+// ---- Drawing: every dot is a point of light, blurred the way a lens would. ----
+
+const TURN = 'uniform mat3 turn;';
+const POINT_VS = `
+  attribute vec3 at; attribute vec4 glow;            // glow: colour, brightness
+  ${TURN} uniform vec2 half_; uniform float camera, blur, sky, range;
+  varying vec3 light; varying float size, spread;
+  void main() {
+    vec3 p = turn * at;
+    float w = sky > 0.0 ? p.z : (camera + p.z) / camera;
+    gl_Position = vec4(p.xy * vec2(1.0, -1.0) * (sky > 0.0 ? sky : 1.0) / half_, 0.0, w);
+    float power = glow.a;
+    if (sky == 0.0) power *= mix(0.3, 1.6, clamp(0.5 - p.z / range, 0.0, 1.0));   // nearer is brighter
+    spread = sky > 0.0 ? blur : blur / max(w, 0.2);
+    size = 2.0 * spread * pow(200.0 * power + 1.0, 0.2) + 1.0;
+    gl_PointSize = size;
+    light = glow.rgb * power;
+  }`;
+const POINT_FS = `
+  precision highp float;
+  varying vec3 light; varying float size, spread;
+  void main() {
+    float d = length(gl_PointCoord - 0.5) * size;
+    float fall = pow(1.0 + d * d / (spread * spread), -2.5) * smoothstep(0.5, 0.35, d / size);
+    gl_FragColor = vec4(1.0 - exp(-light * fall * 1.6), 1.0);
+  }`;
+const HAZE_VS = `
+  attribute vec3 at; attribute vec4 glow;
+  ${TURN} uniform vec2 half_; uniform float camera, blur;
+  varying vec3 light;
+  void main() {
+    vec3 p = turn * at;
+    float w = (camera + p.z) / camera;
+    gl_Position = vec4(p.xy * vec2(1.0, -1.0) / half_, 0.0, w);
+    gl_PointSize = blur / max(w, 0.2);
+    light = glow.rgb * glow.a;
+  }`;
+const NOISE = `
+  float hash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }`;
+const HAZE_FS = `
+  precision highp float;
+  varying vec3 light; ${NOISE}
+  void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float fall = max(0.0, 1.0 - dot(c, c));
+    gl_FragColor = vec4(light * fall * fall + (hash(gl_FragCoord.xyx) - 0.5) / 255.0, 1.0);
+  }`;
+const FULL_VS = 'attribute vec2 at; varying vec2 uv; void main() { uv = at; gl_Position = vec4(at, 0.0, 1.0); }';
+// Painted once onto the six sides of a cube around the viewer.
+const GALAXY_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 side; uniform vec3 pole; ${NOISE}
+  float noise(vec3 p) {
+    vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); i += 64.0;
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  float cloud(vec3 p) {
+    float sum = 0.0, size = 0.5;
+    for (int i = 0; i < 6; i++) { sum += noise(p) * size; p = p * 2.03 + 7.1; size *= 0.5; }
+    return sum;
+  }
+  void main() {
+    vec3 d = normalize(side * vec3(uv, 1.0));
+    float h = dot(d, pole) + (cloud(d * 2.0) - 0.5) * 0.22;
+    float band = exp(-h * h / 0.045), core = exp(-h * h / 0.008);
+    float mist = cloud(d * 3.5 + 11.0);
+    float dust = smoothstep(0.44, 0.66, cloud(d * 5.0 + 23.0)) * exp(-h * h / 0.012);
+    vec3 c = band * smoothstep(0.2, 0.8, mist) * vec3(0.085, 0.095, 0.135) + core * mist * vec3(0.17, 0.135, 0.105);
+    c *= 1.0 - 0.88 * dust;
+    c += band * smoothstep(0.6, 0.78, cloud(d * 4.0 + 41.0)) * vec3(0.10, 0.022, 0.035);   // glowing hydrogen
+    gl_FragColor = vec4(sqrt(c + vec3(0.003, 0.004, 0.008)), 1.0);
+  }`;
+const SKY_FS = `
+  precision highp float;
+  varying vec2 uv; ${TURN} uniform vec2 half_; uniform float sky; uniform samplerCube galaxy; ${NOISE}
+  void main() {
+    vec3 c = textureCube(galaxy, vec3(uv * vec2(1.0, -1.0) * half_ / sky, 1.0) * turn).rgb;
+    gl_FragColor = vec4(c * c + (hash(gl_FragCoord.xyx) - 0.5) / 255.0, 1.0);
+  }`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source);
+    gl.compileShader(s);
+    gl.attachShader(p, s);
+  }
+  gl.bindAttribLocation(p, 0, 'at');
+  gl.bindAttribLocation(p, 1, 'glow');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error([gl.getProgramInfoLog(p), ...gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s))].join('\n'));
+  const at = {};
+  return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
+}
+
+let points, haze, skyView, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+let stored = 0;                        // how many settled dots the graphics card already has
+const live = new Float32Array(7 * 12000);
+const PUFF_EVERY = 16;
+
+function prepare() {
+  points = program(POINT_VS, POINT_FS);
+  haze = program(HAZE_VS, HAZE_FS);
+  skyView = program(FULL_VS, SKY_FS);
+  [corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer] = Array.from({ length: 5 }, () => gl.createBuffer());
+  for (const [buffer, count] of [[wordBuffer, MAX_SETTLED], [hazeBuffer, Math.ceil(MAX_SETTLED / PUFF_EVERY)]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, 28 * count, gl.DYNAMIC_DRAW);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, corners);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+  const stars = new Float32Array(7 * SKY_STARS);
+  for (let i = 0; i < SKY_STARS;) {
+    const y = Math.random() * 2 - 1, a = Math.random() * Math.PI * 2, r = Math.sqrt(1 - y * y);
+    const x = Math.cos(a) * r, z = Math.sin(a) * r, h = x * POLE[0] + y * POLE[1] + z * POLE[2];
+    if (Math.random() > 0.3 + 0.7 * Math.exp(-h * h / 0.05)) continue;     // crowd towards the Milky Way
+    const c = starlight();
+    stars.set([x, y, z, c[0], c[1], c[2], magnitude(0.05, 25, 1.25)], 7 * i++);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, skyBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, stars, gl.STATIC_DRAW);
+
+  const SIZE = 512, paint = program(FULL_VS, GALAXY_FS);
+  gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+    [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, k, v);
+  const sides = [                                    // right, down and forward for each side
+    [0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 1, 0],
+    [1, 0, 0, 0, 0, -1, 0, -1, 0], [1, 0, 0, 0, -1, 0, 0, 0, 1], [-1, 0, 0, 0, -1, 0, 0, 0, -1]];
+  sides.forEach((_, i) => gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, gl.RGBA, SIZE, SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null));
+  const target = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, SIZE, SIZE);
+  gl.useProgram(paint.p);
+  gl.uniform3fv(paint.u('pole'), POLE);
+  attach(corners, 2);
+  sides.forEach((side, i) => {
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, gl.getParameter(gl.TEXTURE_BINDING_CUBE_MAP), 0);
+    gl.uniformMatrix3fv(paint.u('side'), false, side);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  });
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.blendFunc(gl.ONE, gl.ONE);
+}
+
+function attach(buffer, size) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.enableVertexAttribArray(0);
+  if (size === 2) {
+    gl.disableVertexAttribArray(1);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  } else {
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+  }
+}
+
+// Send only the dots that landed since the last frame; the rest stay on the graphics card.
+function store() {
+  if (stored === settled.length) return;
+  const dots = [], puffs = [], firstPuff = Math.ceil(stored / PUFF_EVERY);
+  for (let i = stored; i < settled.length; i++) {
+    const d = settled[i];
+    dots.push(d.x, d.y, d.z, ...d.color.slice(0, 3), d.light);
+    if (i % PUFF_EVERY === 0) puffs.push(d.x, d.y, d.z, ...(i % (3 * PUFF_EVERY) ? [0.35, 0.55, 1] : [1, 0.35, 0.5]), 0.016);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, wordBuffer);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 28 * stored, new Float32Array(dots));
+  gl.bindBuffer(gl.ARRAY_BUFFER, hazeBuffer);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 28 * firstPuff, new Float32Array(puffs));
+  stored = settled.length;
+}
+
+function draw() {
+  store();
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const turning = [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
+  const focal = Math.max(W, H) * 0.8;
+  const use = ({ p, u }, values) => {
+    gl.useProgram(p);
+    gl.uniformMatrix3fv(u('turn'), false, turning);
+    gl.uniform2f(u('half_'), W / 2, H / 2);
+    for (const name in values) gl.uniform1f(u(name), values[name]);
+  };
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.BLEND);
+  use(skyView, { sky: focal });
+  attach(corners, 2);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.BLEND);
+  use(points, { sky: focal, blur: 0.62 * dpr, camera, range: 1 });
+  attach(skyBuffer);
+  gl.drawArrays(gl.POINTS, 0, SKY_STARS);
+
+  // A faint haze around the word, like the gas around a young cluster.
+  use(haze, { camera, blur: word.h * 0.42 * dpr });
+  attach(hazeBuffer);
+  gl.drawArrays(gl.POINTS, 0, Math.ceil(stored / PUFF_EVERY));
+
+  const range = Math.abs(sy * cp) * word.w + Math.abs(cy * cp) * word.d + Math.abs(sp) * word.h;
+  use(points, { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, camera, range });
+  attach(wordBuffer);
+  gl.drawArrays(gl.POINTS, 0, stored);
+
+  let n = 0;
+  const add = (d, c, light) => {
+    if (n >= 12000) return;
+    const i = 7 * n++;
+    live[i] = d.x; live[i + 1] = d.y; live[i + 2] = d.z;
+    live[i + 3] = c[0]; live[i + 4] = c[1]; live[i + 5] = c[2]; live[i + 6] = light;
+  };
+  for (const d of falling) add(d, STARLIGHT[0], RAIN_LIGHT);
+  for (const d of fresh) add(d, d.color, d.light * 2 * Math.exp(-3 * d.age));   // a flare as it lands
+  for (const d of debris) add(d, d.color, d.light);
+  if (!n) return;
+  attach(liveBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, live.subarray(0, 7 * n), gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.POINTS, 0, n);
+}
+
+const resting = () => performance.now() - touched > REST_AFTER * 1000;
+
+// Draw only while there is something to see: smoothly while the view is being
+// turned, at half that rate otherwise, and not at all once the page is resting.
+function frame(now) {
+  const spinning = Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01;
+  const busy = drag || spinning || debris.length;
+  if (now - last < 1000 / (busy ? 60 : 30) - 3) return void requestAnimationFrame(frame);
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
+  last = now;
+  turn(dt);
+  if (!still.matches) rain(dt);
+  if (!still.matches || dirty) draw();
+  dirty = false;
+  awake = still.matches ? !!(drag || spinning) : !(resting() && !busy && !falling.length && !fresh.length);
+  if (awake) requestAnimationFrame(frame);
+}
+
+function wake() {
+  touched = performance.now();
+  if (awake) return;
+  awake = true;
+  last = touched;
+  requestAnimationFrame(frame);
+}
+
+// Knock the word down, then let it rain again.
+function scatter() {
+  if (!still.matches) for (const d of settled) debris.push({
+    ...d, vx: spread(W * 0.4), vy: -Math.random() * H * 0.6, vz: spread(W * 0.4),
+  });
+  restart();
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (drag || e.button) return;
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, travelled: 0 };
+  yawSpeed = pitchSpeed = 0;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('dragging');
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  const dt = Math.max(0.008, (e.timeStamp - drag.at) / 1000);
+  drag.travelled += Math.hypot(dx, dy);
+  drag.x = e.clientX; drag.y = e.clientY; drag.at = e.timeStamp;
+  if (drag.travelled < 5) return;      // still a click
+  look(-dx * 0.007, dy * 0.007);
+  yawSpeed = Math.max(-6, Math.min(6, -dx * 0.007 / dt));
+  pitchSpeed = Math.max(-6, Math.min(6, dy * 0.007 / dt));
+});
+function release(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  const clicked = drag.travelled < 5;
+  // No spin if the pointer had stopped before letting go.
+  if (still.matches || e.timeStamp - drag.at > 80) yawSpeed = pitchSpeed = 0;
+  drag = null;
+  canvas.classList.remove('dragging');
+  if (clicked && e.type === 'pointerup') scatter();
+}
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+const ARROWS = { ArrowLeft: [0.12, 0], ArrowRight: [-0.12, 0], ArrowUp: [0, -0.12], ArrowDown: [0, 0.12] };
+addEventListener('keydown', e => {
+  if (e.target !== document.body || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (ARROWS[e.key]) look(...ARROWS[e.key]);
+  else if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) scatter();
+  else return;
+  e.preventDefault();
+});
+let resizing;
+addEventListener('resize', () => { clearTimeout(resizing); if (gl) resizing = setTimeout(setup, 150); });
+still.addEventListener('change', () => { if (gl) setup(); });
+
+if (gl) {
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => location.reload());
+  prepare();
+  document.documentElement.classList.add('live');
+  setup();
+  addEventListener('pointermove', wake, { passive: true });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+}
+</script>
+</body>
+</html>
