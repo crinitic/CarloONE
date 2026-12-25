@@ -38,7 +38,8 @@
 // invisible solid letters light up as stars. Drag (or use the arrow keys) to look
 // around; click, tap or press space to open a black hole that swallows the word.
 // W, A, S and D fly, E and Q rise and sink, shift goes faster, and R flies back.
-// Up close, every star turns out to have planets of its own.
+// Up close, every star turns out to have planets of its own, and closer still, those
+// with solid ground have mountains and seas to land among.
 const DOTS_PER_SECOND = 1500;
 const AIMED = 0.8;         // share of dots aimed at the space around the word
 const MAX_SETTLED = 6000;
@@ -50,7 +51,7 @@ const START = { yaw: 0.22, pitch: 0.1 };
 const REST_AFTER = 60;     // seconds without input before the page stops drawing altogether
 
 const canvas = document.querySelector('canvas');
-const gl = canvas.getContext('webgl', { alpha: false, antialias: false });
+const gl = canvas.getContext('webgl', { alpha: false, antialias: (devicePixelRatio || 1) < 1.5 });
 const svg = document.querySelector('svg');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -79,18 +80,32 @@ let { yaw, pitch } = START, yawSpeed = 0, pitchSpeed = 0;
 let flying = false, homing = null;
 let eye = [0, 0, 0], speed = [0, 0, 0];   // where a flying viewer is, and how fast they move
 let focal, far, wide;                  // focal length for the word: now, when circling, and when flying
+let pose = null;                       // which way a flying viewer looks: a rotation, like view()
+let up = [0, -1, 0], steady = 1;       // away from the ground, for a flying viewer, and how much that matters here
+let anchor = null;                     // the nearest planet, if it is close enough to travel along with
+let stale = false;                     // the window has changed size, but the word has not followed yet
 let nearby = [], horizon = 0, clock = 0;      // the stars that show their planets, and how far that goes
 const held = new Set(), tapped = new Set();   // keys that are down, and keys not yet acted upon
 let drag = null, owed = 0, last = 0, dirty = true;
 let awake = false, touched = 0;
+let sharp = 1, pace = { frames: 0, time: 0 };   // fewer pixels when a landscape is too much for the graphics card
 
 function setup() {
-  const before = word && word.w;
+  sharp = 1;
   dpr = Math.min(devicePixelRatio || 1, 2);
   W = Math.max(1, innerWidth);
   H = Math.max(1, innerHeight);
   canvas.width = Math.round(W * dpr);
   canvas.height = Math.round(H * dpr);
+  far = Math.max(W, H) * 1.5;
+  wide = Math.max(W, H) * 0.8;         // the same as for the sky, so that both turn together
+  stale = flying;
+  if (flying) {                        // do not take the world away from under a flying viewer
+    focal = wide;
+    dirty = true;
+    return wake();
+  }
+  focal = far;
 
   // Draw the word off screen, as large as fits, and keep its pixels as the mask.
   const box = svg.viewBox.baseVal;
@@ -106,11 +121,6 @@ function setup() {
   word = { w, h, d: h * THICKNESS, pixels: o.getImageData(0, 0, w, h).data };
 
   radius = Math.max(0.9, h / 150);
-  far = Math.max(W, H) * 1.5;
-  wide = Math.max(W, H) * 0.8;         // the same as for the sky, so that both turn together
-  focal = flying ? wide : far;
-  if (homing) land();
-  if (flying) eye = eye.map(v => v * word.w / before);
   reach = Math.max(W * 0.6, word.w * 0.6);
 
   falling = []; hole = null;
@@ -183,8 +193,10 @@ const steer = () => [down('ArrowLeft') - down('ArrowRight'), down('ArrowDown') -
 const thrust = () => [down('KeyD') - down('KeyA'), down('KeyQ') - down('KeyE'), down('KeyW') - down('KeyS')];
 const spinning = () => Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01 || steer().some(Boolean);
 const strayed = () => Math.hypot(...eye) / (wide * 3);     // above 1, the viewer is eased back
+let settling = false;                  // the horizon is still being levelled, or the ground still taking shape
 const moving = () => !!homing || flying &&
-  (focal !== wide || thrust().some(Boolean) || Math.hypot(...speed) > radius * 0.002 || strayed() > 1.001);
+  (focal !== wide || thrust().some(Boolean) || Math.hypot(...speed) > (anchor ? anchor.r * Math.min(1e-4, Math.max(1e-8, anchor.height * 0.02)) : radius * 0.002) ||
+   settling || strayed() > 1.001);
 
 function turn(dt) {
   if (drag || homing) return;
@@ -203,8 +215,17 @@ function turn(dt) {
 }
 
 function look(dYaw, dPitch) {
-  yaw += dYaw;
-  pitch = Math.max(-1.3, Math.min(1.3, pitch + dPitch));
+  if (flying) {
+    const lean = m => dot3(unsee(m, [0, 0, 1]), up);
+    // In between, turn around the viewer's own axis and not around one that is about to change.
+    const own = unsee(pose, [0, -1, 0]), axis = unit(own.map((v, i) => v + (up[i] - v) * steady));
+    pose = times(pose, rotation(axis, -dYaw));
+    const next = times(rotation([1, 0, 0], dPitch), pose);
+    if (steady < 0.5 || Math.abs(lean(next)) < 0.97 || Math.abs(lean(next)) < Math.abs(lean(pose))) pose = next;
+  } else {
+    yaw += dYaw;
+    pitch = Math.max(-1.3, Math.min(1.3, pitch + dPitch));
+  }
   dirty = true;
   wake();
 }
@@ -222,6 +243,7 @@ function stay() {
 function takeOff() {
   stay();
   if (flying) return;
+  pose = view();
   flying = true;
   eye = facing(yaw, pitch, focal);
   speed = [0, 0, 0];
@@ -241,20 +263,33 @@ function fly(dt) {
   focal = next;
 
   const [right, sink, on] = thrust(), length = Math.hypot(right, sink, on);
-  const way = side.map((v, i) => (v * right + (i === 1 ? sink : 0) + ahead[i] * on) / (length || 1));
+  const way = side.map((v, i) => (v * right - up[i] * sink + ahead[i] * on) / (length || 1));
   const boost = down('ShiftLeft', 'ShiftRight');
-  const top = length && Math.min(word.w * 0.65 * (boost ? 3 : 1), safeSpeed(way) * (boost ? 5 : 1));
-  const ease = still.matches ? 1 : 1 - Math.exp((length ? -4 : -2) * dt);
-  speed = speed.map((v, i) =>
-    v + (way[i] * top - v) * ease);
+  const top = length && Math.min(word.w * 0.65 * (boost ? 3 : 1), safeSpeed(way, boost) * (boost ? 5 : 1));
+  // Brake harder than speeding up, so as not to hit the ground.
+  const ease = still.matches ? 1 : 1 - Math.exp((!length ? -2 : Math.hypot(...speed) > top ? -14 : -4) * dt);
+  speed = speed.map((v, i) => v + (way[i] * top - v) * ease);
+  const before = anchor && unit(eye.map((v, i) => v - anchor.at[i]));
   eye = eye.map((v, i) => v + speed[i] * dt + ahead[i] * closer);
+  if (anchor && anchor.ratio < 3) {
+    // Going around the planet, keep the horizon where it is.
+    const after = unit(eye.map((v, i) => v - anchor.at[i])), axis = cross(before, after), sine = Math.hypot(...axis);
+    if (sine > 1e-9) turnWorld(rotation(unit(axis), Math.asin(Math.min(1, sine)) * (1 - smooth(0.02, 0.15, anchor.height))));
+    // On the way down, pull up in time to arrive looking ahead and not at the ground.
+    if (on > 0 && !drag && !steer()[1]) {
+      const fall = Math.asin(Math.max(-1, Math.min(1, -dot3(ahead, after)))), low = anchor.height / CLEAR;
+      const most = !solid(anchor.look) ? 0.4 + 1.2 * smooth(DEEP, 1.01, anchor.ratio) : low < 1.5 ? 0.02 : 0.12 + 0.21 * Math.max(0, Math.log(low / 2));
+      if (fall > most) pose = times(rotation([1, 0, 0], (most - fall) * (1 - Math.exp((solid(anchor.look) ? -4 : -1) * dt))), pose);
+    }
+  }
 
   const back = strayed();
   if (back > 1) eye = eye.map(v => v * (1 - (1 - 1 / back) * (1 - Math.exp(-3 * dt))));
 }
 
 // Slow down on the way to a star or planet, so as to arrive in front of it and not fly past.
-function safeSpeed(way) {
+const PACE = 1.15;
+function safeSpeed(way, boost) {
   let best = Infinity;
   const mind = (x, y, z, size, weight) => {
     x -= eye[0]; y -= eye[1]; z -= eye[2];
@@ -262,67 +297,107 @@ function safeSpeed(way) {
     const aside = Math.sqrt(Math.max(0, x * x + y * y + z * z - along * along));
     // Only what is straight ahead, or close by, needs much care.
     const left = along > 0 ? Math.max(0, along - 3.5 * size) : along * (1 - along / (6 * radius));
-    best = Math.min(best, 1.3 * Math.hypot(left, aside * (1.2 + aside / (3 * radius))) / weight);
+    best = Math.min(best, PACE * Math.hypot(left, aside * (1.2 + aside / (3 * radius))) / weight);
   };
   for (const d of settled) mind(d.x, d.y, d.z, d.system ? d.system.r * radius : 0, 1);
-  for (const { bodies } of nearby) for (const { at, r } of bodies.slice(1)) {
-    const weight = 1 - smooth(10, 25, away(at) / r);
-    if (weight > 0) mind(...at, r, weight);
+  // The same pace all the way to a planet: every second, much the same share of what is left.
+  for (const { bodies } of nearby) for (const { look, at, r } of bodies.slice(1)) {
+    const to = at.map((v, i) => v - eye[i]), distance = Math.hypot(...to), ratio = distance / r, towards = dot3(to, way) / distance;
+    // In the clouds of a gas planet, sink ever slower. The way out is always quick.
+    const leaving = solid(look) ? 0 : smooth(0, 0.5, -towards);
+    const left = solid(look) ? (anchor && anchor.look === look ? anchor.height : ratio - 1) : Math.max(0, ratio - 1) * (1 - leaving) + (ratio - DEEP) * leaving;
+    const least = solid(look) ? 0.000015 : 0.005 * (towards > 0 ? smooth(0, 0.01, ratio - DEEP) : 1) + 0.0002;
+    // Far away it only matters when the viewer is heading for it.
+    const free = 1 + 5 * smooth(3, 20, ratio) * (towards > 0 ? smooth(0, 1, (1 - towards * towards) * 6) : 0.3);
+    best = Math.min(best, (PACE * left * free * (boost ? 0.5 : 1) + least) * r);
   }
   return best;
 }
 
-// Close to a planet, travel along with it. And never end up inside anything.
+// Turn the viewer, and where they are going, by a rotation of the world around them.
+function turnWorld(turned) {
+  pose = times(pose, turnedBack(turned));
+  speed = see(turned, speed);
+}
+
+// Close to a planet, travel along with it, and closer still turn with it. And never end up inside anything.
 function follow(dt) {
+  if (!still.matches) clock += dt;
+  settling = false;
   if (!flying || homing) return;
-  if (!still.matches) {
-    clock += dt;
-    let closest = 20, star, index;
-    for (const n of nearby) n.bodies.forEach(({ at, r }, i) => {
-      if (i && away(at) / r < closest) { closest = away(at) / r; star = n; index = i; }
-    });
-    if (star) {
-      const from = star.bodies[index].at, to = bodiesOf(star.d)[index].at, pull = 1 - smooth(8, 20, closest);
-      eye = eye.map((v, i) => v + (to[i] - from[i]) * pull);
-    }
+  if (anchor && !still.matches) {
+    const { look, at, ratio } = anchor, to = bodiesOf(anchor.d)[anchor.index].at, pull = 1 - smooth(200, 400, ratio);
+    const turned = rotation(look.pole, look.spin * dt * (1 - smooth(2.5, 6, ratio)));
+    const from = see(turned, eye.map((v, i) => v - at[i]));
+    turnWorld(turned);
+    eye = from.map((v, i) => at[i] + v + (to[i] - at[i]) * pull);
   }
-  for (const { bodies } of nearby) for (const { at, r } of bodies) {
-    const gap = away(at);
-    if (gap < 1.4 * r) eye = eye.map((v, i) => at[i] + (gap ? (v - at[i]) / gap : i === 2 ? -1 : 0) * 1.4 * r);
-  }
+  for (const { d, bodies } of nearby) bodies.forEach(({ look, r }, i) => {
+    if (away(bodies[i].at) > 2 * r) return;
+    const at = bodiesOf(d)[i].at, out = eye.map((v, k) => v - at[k]), gap = Math.hypot(...out) || 1;
+    const normal = out.map(v => v / gap), firm = solid(look);
+    // Stay higher while the ground below is still coarse, because that is less exact.
+    const clear = Math.max(CLEAR, 0.02 * (ground && ground.look === look ? ground.below : 1));
+    const least = firm ? 1 + clear + heightAt(look, axes(look).map(a => dot3(a, normal))) : look.kind === GIANT ? DEEP : 1.4;
+    if (gap >= least * r) return;
+    const soft = gap + (least * r - gap) * (1 - Math.exp(-12 * dt)), lifted = firm ? Math.max(soft, (least - 0.6 * clear) * r) : least * r;
+    eye = at.map((v, k) => v + normal[k] * lifted);
+    const inward = Math.min(0, dot3(speed, normal));
+    speed = speed.map((v, k) => v - normal[k] * inward);
+    if (least * r - lifted > 0.02 * CLEAR * r) settling = true;
+  });
+
+  // Level the horizon, unless the viewer looks straight up or down.
+  const upright = see(pose, up), sure = Math.hypot(upright[0], upright[1]), lean = Math.atan2(-upright[0], -upright[1]);
+  const rate = 2 * smooth(0.1, 0.8, sure) * steady;
+  const roll = Math.max(-0.4 * dt, Math.min(0.4 * dt, lean * (1 - Math.exp(-rate * dt))));     // never in a hurry
+  if (Math.abs(lean) > 1e-4) pose = times(rotation([0, 0, 1], roll), pose);
+  if (Math.abs(lean) > 0.002 && rate > 0.01) settling = true;
+  // Rounding errors must not add up.
+  const right = unit([pose[0], pose[3], pose[6]]), front = [pose[2], pose[5], pose[8]];
+  const down_ = unit(cross(front, right)), on = cross(right, down_);
+  pose = [0, 1, 2].flatMap(i => [right[i], down_[i], on[i]]);
 }
 
 // Fly back to the start, around the word and not through it, while turning to face it.
 function goHome() {
   if (drag || homing) return;
-  if (!flying) eye = facing(yaw, pitch, focal);
+  const circling = !flying;
+  if (circling) { eye = facing(yaw, pitch, focal); pose = view(); }
   const near = a => Math.atan2(Math.sin(a), Math.cos(a));
   const distance = Math.max(1, Math.hypot(...eye));
   const fromYaw = near(Math.atan2(eye[0], -eye[2]) - START.yaw);
   const fromPitch = Math.asin(Math.max(-1, Math.min(1, -eye[1] / distance)));
-  homing = { age: 0, circling: !flying, distance, focal, yaw: fromYaw, pitch: fromPitch - START.pitch,
-             offYaw: near(yaw - START.yaw - fromYaw), offPitch: pitch - fromPitch };
+  // How the view differs from facing the word, as one turn about one axis.
+  const m = times(pose, turnedBack(angles(START.yaw + fromYaw, fromPitch)));
+  const angle = Math.acos(Math.max(-1, Math.min(1, (m[0] + m[4] + m[8] - 1) / 2)));
+  let axis = [m[5] - m[7], m[6] - m[2], m[1] - m[3]];
+  if (Math.hypot(...axis) < 1e-3)      // no turn at all, or half a turn
+    axis = [[m[0] + 1, m[1], m[2]], [m[3], m[4] + 1, m[5]], [m[6], m[7], m[8] + 1]].sort((a, b) => Math.hypot(...b) - Math.hypot(...a))[0];
+  homing = { age: 0, circling, distance, focal, yaw: fromYaw, pitch: fromPitch - START.pitch, axis: unit(axis), angle };
   flying = true;
   yawSpeed = pitchSpeed = 0;
+  speed = [0, 0, 0];
   wake();
 }
 
 function glide(dt) {
   homing.age += dt;
   const t = still.matches ? 1 : Math.min(1, homing.age / 1.8), left = 1 - t * t * t * (t * (t * 6 - 15) + 10);
-  if (t === 1) return land();
-  const a = START.yaw + homing.yaw * left, b = START.pitch + homing.pitch * left;
-  yaw = a + homing.offYaw * left;
-  pitch = b + homing.offPitch * left;
+  if (t === 1) return arrive();
+  yaw = START.yaw + homing.yaw * left;
+  pitch = START.pitch + homing.pitch * left;
+  pose = times(rotation(homing.axis, homing.angle * left), angles(yaw, pitch));
   focal = far + (homing.focal - far) * left;
-  eye = facing(a, b, far + (homing.distance - far) * left);
+  eye = facing(yaw, pitch, far + (homing.distance - far) * left);
 }
 
-function land() {
+function arrive() {
   ({ yaw, pitch } = START);
   flying = false;
   homing = null;
   focal = far;
+  if (stale) setup();
 }
 
 // ---- Planets: no two dots are closer than twice their radius, so that is how far each system reaches. ----
@@ -333,7 +408,7 @@ const PALETTES = {                     // dark, light and accent colours
     [[0.38, 0.27, 0.12], [0.80, 0.64, 0.36], [0.95, 0.85, 0.6]], [[0.11, 0.15, 0.20], [0.38, 0.45, 0.52], [0.7, 0.75, 0.8]]],
   ice: [[[0.32, 0.45, 0.58], [0.80, 0.88, 0.95], [1, 1, 1]], [[0.40, 0.33, 0.40], [0.85, 0.78, 0.80], [1, 0.95, 0.95]]],
   [OCEAN]: [[[0.01, 0.06, 0.20], [0.10, 0.26, 0.07], [0.45, 0.36, 0.20]], [[0.01, 0.13, 0.17], [0.32, 0.22, 0.09], [0.6, 0.45, 0.25]],
-    [[0.03, 0.04, 0.16], [0.28, 0.08, 0.16], [0.5, 0.3, 0.35]]],
+    [[0.02, 0.05, 0.16], [0.27, 0.17, 0.16], [0.5, 0.4, 0.38]]],
   [GIANT]: [[[0.45, 0.24, 0.12], [0.90, 0.76, 0.56], [0.75, 0.22, 0.10]], [[0.62, 0.48, 0.26], [0.95, 0.86, 0.64], [1, 0.95, 0.8]],
     [[0.04, 0.12, 0.42], [0.18, 0.42, 0.85], [0.8, 0.9, 1]], [[0.22, 0.50, 0.56], [0.55, 0.82, 0.85], [0.9, 1, 1]],
     [[0.24, 0.10, 0.34], [0.66, 0.42, 0.72], [1, 0.75, 0.85]], [[0.10, 0.26, 0.16], [0.52, 0.70, 0.42], [0.95, 0.95, 0.7]]],
@@ -355,7 +430,8 @@ function plane(n) {
 function body(kind, r, orbit, around, tilt, colors = pick(PALETTES[kind])) {
   const pole = nudge(around, tilt);
   return { kind, r, orbit, turns: plane(nudge(around, 0.06)), phase: between(0, 7), pole, sides: plane(pole),
-           spin: between(0.05, 0.2), seed: between(0, 40), ring: [0, 0], moons: [],
+           spin: between(0.004, 0.012), seed: between(0, 40), ring: [0, 0], moons: [], air: [0, 0, 0, 0],
+
            colors: colors.map(c => c.map(v => v * between(0.85, 1.15))) };
 }
 
@@ -373,6 +449,10 @@ function systemOf(d) {
       : zone < 1.35 ? (luck < 0.7 ? OCEAN : ROCK) : luck < 0.7 ? GIANT : ROCK;
     const p = body(kind, kind === GIANT ? between(0.02, 0.034) : between(0.007, 0.015), a, up, 0.45,
       kind === ROCK && zone > 1.35 ? pick(PALETTES.ice) : undefined);
+    if (kind === OCEAN) {
+      p.air = [between(0.18, 0.32), between(0.45, 0.6), 1, 1];
+    } else if (kind === LAVA) p.air = [0.8, 0.28, 0.12, between(0.1, 0.5)];
+    else if (kind === ROCK && Math.random() < 0.6) p.air = [...p.colors[1].map(x => 0.2 + 0.8 * x), between(0.05, 0.5)];
     p.rate = 0.12 * Math.pow(0.3 / a, 1.5);
     if (kind === GIANT && Math.random() < 0.45) p.ring = [between(1.3, 1.6), between(1.9, 2.5)];
     const moons = Math.floor(Math.random() * (kind === GIANT ? 4 : 1.6));
@@ -400,7 +480,11 @@ function bodiesOf(d) {
 }
 
 function explore() {
+  const before = anchor && anchor.look;
   nearby = [];
+  anchor = null;
+  up = [0, -1, 0];
+  steady = 1;
   horizon = radius * 24;
   if (!flying) return;
   const close = [];
@@ -414,6 +498,323 @@ function explore() {
     const fade = 1 - smooth(0.6, 1, distance / horizon);
     if (fade > 0) nearby.push({ d, fade, bodies: bodiesOf(d) });
   }
+  // Travel along with the planet or moon that the viewer is heading for, or else with the nearest one.
+  const ahead = unsee(view(), [0, 0, 1]);
+  let nearest = Infinity;
+  for (const { d, bodies } of nearby) bodies.forEach(({ look, at, r }, index) => {
+    const ratio = away(at) / r;
+    if (!index || ratio > 400) return;
+    const along = dot3(at.map((v, i) => v - eye[i]), ahead) / r, miss = Math.sqrt(Math.max(0, ratio * ratio - along * along));
+    // Whatever is right underfoot comes first, then the first thing straight ahead.
+    const counts = ratio < 1.5 ? 0 : along > 0 && miss < (look === before ? 4 : 1.3) ? (look === before ? 0.5 : 1) + Math.min(1, ratio * r / (10 * radius))
+      : along > 0 ? Math.min(ratio + 2, 3 + miss + ratio * 0.05) : ratio + 2;
+    if (counts < nearest) { nearest = counts; anchor = { d, index, look, at, r, ratio }; }
+  });
+  if (!anchor) return;
+  const out = unit(eye.map((v, i) => v - anchor.at[i]));
+  anchor.local = axes(anchor.look).map(a => dot3(a, out));
+  anchor.height = anchor.ratio - 1 - (solid(anchor.look) && anchor.ratio < 3 ? heightAt(anchor.look, anchor.local) : 0);
+  // Near the ground, away from it is up. In between, no direction is.
+  if (anchor.ratio < 3) up = out;
+  steady = anchor.ratio < 3 ? 1 - smooth(0.05, 0.7, anchor.height) : smooth(3, 12, anchor.ratio);
+}
+
+// ---- Ground: close to a planet, real terrain takes the place of the painted ball. ----
+// Everything here is measured in radii of the planet, and turns along with it.
+
+const SEA = 0.51;                      // how high the land noise must be to rise above the sea
+const CLEAR = 0.0000012;                 // how far above the ground the viewer stays
+const PATCH = 32, DEEPEST = 19;        // squares along each side of a patch, and how often it can be split
+const SPLIT = 2.5;                     // split a patch when it is closer than this many times its size
+const PATCH_FLOATS = 13;
+// Turns each finer layer of noise a little further, so that their grids don't line up and show.
+const TWIST = rotation([0.48, 0.6, 0.64], 1.1), [T0, T1, T2, T3, T4, T5, T6, T7, T8] = TWIST;
+const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 42000000];   // how fine the noise in the colours of the ground is
+const DEEP = 0.98;                     // how far into a gas planet the viewer can sink
+const solid = look => look.kind === ROCK || look.kind === OCEAN || look.kind === LAVA;
+
+// The same noise as in the shaders. It uses whole numbers, so that both agree exactly.
+const PERM = Uint16Array.from({ length: 580 }, (_, x) => { x %= 289; return ((34 * x + 1) * x) % 289; });
+function noise(x, y, z) {
+  let i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+  x -= i; y -= j; z -= k;
+  x *= x * (3 - 2 * x); y *= y * (3 - 2 * y); z *= z * (3 - 2 * z);
+  i -= 289 * Math.floor(i / 289); j -= 289 * Math.floor(j / 289); k -= 289 * Math.floor(k / 289);
+  const a = PERM[i], b = PERM[i + 1];
+  const a0 = PERM[a + j], a1 = PERM[a + j + 1], b0 = PERM[b + j], b1 = PERM[b + j + 1];
+  const p = PERM[a0 + k] * (1 - z) + PERM[a0 + k + 1] * z, q = PERM[b0 + k] * (1 - z) + PERM[b0 + k + 1] * z;
+  const r = PERM[a1 + k] * (1 - z) + PERM[a1 + k + 1] * z, s = PERM[b1 + k] * (1 - z) + PERM[b1 + k + 1] * z;
+  return ((p * (1 - x) + q * x) * (1 - y) + (r * (1 - x) + s * x) * y) / 288;
+}
+function cloud(x, y, z) {
+  let sum = 0, size = 0.5;
+  for (let i = 0; i < 6; i++) { sum += noise(x, y, z) * size; x = x * 2.03 + 7.1; y = y * 2.03 + 7.1; z = z * 2.03 + 7.1; size *= 0.5; }
+  return sum;
+}
+// Sharp crests, for mountains.
+function ridges(x, y, z) {
+  let sum = 0, size = 0.55, last = 1;
+  for (let i = 0; i < 6; i++) {
+    let n = 1 - Math.abs(2 * noise(x, y, z) - 1);
+    n *= n;
+    sum += n * size * last;
+    last = Math.min(1, n * 1.6);
+    const a = T0 * x + T3 * y + T6 * z, b = T1 * x + T4 * y + T7 * z, c = T2 * x + T5 * y + T8 * z;
+    x = a * 2.1 + 3.7; y = b * 2.1 + 3.7; z = c * 2.1 + 3.7; size *= 0.5;
+  }
+  return sum;
+}
+// Rougher and rougher ground. A patch leaves out what is too small for it to show.
+function hills(x, y, z, seed, depth) {
+  let sum = 0, often = 78, size = 0.001;
+  for (let i = 0; i < 16 && i < depth + 2; i++) {
+    sum += (noise(x * often + seed, y * often, z * often) - 0.5) * size;
+    const a = T0 * x + T3 * y + T6 * z, b = T1 * x + T4 * y + T7 * z, c = T2 * x + T5 * y + T8 * z;
+    x = a; y = b; z = c;
+    often *= 2.07; size *= 0.49;
+  }
+  return sum;
+}
+// One crater at most in each cell of a grid. The ball cuts through it at some height, so sizes vary.
+function crater(x, y, z, seed) {
+  const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+  const wrap = n => n - 289 * Math.floor(n / 289);
+  const a = PERM[PERM[PERM[wrap(i + seed)] + wrap(j)] + wrap(k)];
+  if (a > 187) return 0;               // no crater here
+  const b = PERM[a + 40], c = PERM[b + 80], e = PERM[c + 120];
+  const d = Math.hypot(x - i - 0.35 - b / 960, y - j - 0.35 - c / 960, z - k - 0.35 - e / 960) / 0.35;
+  return d > 1 ? 0 : d < 0.75 ? 1.25 * (d / 0.75) ** 2 - 1 : 0.25 * (1 - smooth(0.75, 1, d));
+}
+
+// The height of the land in this direction; below zero there is water or lava.
+const land = { height: 0, large: 0, fine: 0 };    // large, fine: the noise that also decides the colours
+function survey(look, x, y, z, depth = DEEPEST) {
+  const s = look.seed;
+  if (look.kind === OCEAN) {
+    const g = cloud(x * 2.2 + s, y * 2.2 + s, z * 2.2 + s), e = g - SEA;
+    land.large = g; land.fine = 0;
+    if (e < 0) land.height = e * 0.015;
+    else {
+      const high = smooth(0.02, 0.11, e), inland = smooth(0, 0.02, e);
+      const lake = smooth(0.60, 0.74, noise(x * 24 + s, y * 24 + s, z * 24 + s + 31)) * (1 - high) * inland;
+      land.height = e * 0.010 + (high && high * ridges(x * 60 + s, y * 60 + s, z * 60) * 0.0045)
+        + hills(x, y, z, s, depth) * (0.25 + 0.75 * high) * inland - lake * 0.0012;
+    }
+  } else if (look.kind === ROCK) {
+    const g = cloud(x * 3 + s, y * 3 + s, z * 3 + s), fine = cloud(x * 11 + s, y * 11 + s, z * 11 + s);
+    land.large = g; land.fine = fine;
+    const high = smooth(0.5, 0.62, g);
+    land.height = (g - 0.5) * 0.010 + (fine - 0.5) * 0.003 + hills(x, y, z, s, depth) * 1.5
+      + (high && high * ridges(x * 45 + s, y * 45, z * 45 + s) * 0.0042)
+      - smooth(0.60, 0.74, noise(x * 8 + s, y * 8 + s, z * 8 + s)) * 0.0010
+      + crater(x * 7, y * 7, z * 7, 3) * 0.0022;
+    // Craters of every size, down to the smallest that this patch can show.
+    for (let i = 0, often = 19; i < 11 && often < 14 * 2 ** depth; i++, often *= 2.9)
+      land.height += crater(x * often, y * often, z * often, 11 + 6 * i) * 0.045 / often;
+  } else {
+    const k = cloud(x * 4 + s + 5, y * 4 + s + 5, z * 4 + s + 5), d = Math.abs(k - 0.48);
+    land.large = cloud(x * 3 + s, y * 3 + s, z * 3 + s); land.fine = k;
+    const high = smooth(0.05, 0.14, d);
+    land.height = (d - 0.022) * 0.016 + (high && high * ridges(x * 60 + s, y * 60 + s, z * 60) * 0.0045)
+      + hills(x, y, z, s, depth) * 1.5 * smooth(0.022, 0.06, d);
+  }
+  return land.height;
+}
+const level = look => look.kind === ROCK ? -1 : 0;        // where the water or lava stands, if there is any
+const heightAt = (look, q) => Math.max(survey(look, q[0], q[1], q[2]), level(look));
+const polar = (q, g) => smooth(0.80, 0.85, Math.abs(q[1]) + 0.3 * (g - 0.5));
+
+// The directions of a planet's own axes at this moment.
+function axes(look) {
+  const a = look.phase + look.spin * clock, [u, v] = look.sides, cos = Math.cos(a), sin = Math.sin(a);
+  return [u.map((x, i) => x * cos + v[i] * sin), look.pole, v.map((x, i) => x * cos - u[i] * sin)];
+}
+
+// The six sides of a cube, blown up into a ball.
+const SIDES = [[[1, 0, 0], [0, 0, 1], [0, 1, 0]], [[-1, 0, 0], [0, 1, 0], [0, 0, 1]], [[0, 1, 0], [1, 0, 0], [0, 0, 1]],
+  [[0, -1, 0], [0, 0, 1], [1, 0, 0]], [[0, 0, 1], [0, 1, 0], [1, 0, 0]], [[0, 0, -1], [1, 0, 0], [0, 1, 0]]];
+function onBall([n, u, v], a, b) {
+  a = Math.tan((a * 2 - 1) * Math.PI / 4); b = Math.tan((b * 2 - 1) * Math.PI / 4);
+  const l = Math.sqrt(1 + a * a + b * b);
+  return [(n[0] + a * u[0] + b * v[0]) / l, (n[1] + a * u[1] + b * v[1]) / l, (n[2] + a * u[2] + b * v[2]) / l];
+}
+
+const ROW = PATCH + 3;                 // one more row on every side: first to find slopes, then as a skirt
+function buildPatch(look, side, depth, i, j) {
+  const part = 1 / 2 ** depth, size = Math.PI / 2 * part, floor = level(look), n = ROW * ROW;
+  const middle = onBall(SIDES[side], (i + 0.5) * part, (j + 0.5) * part);
+  const at = new Float64Array(3 * n), height = new Float64Array(n), large = new Float32Array(n), fine = new Float32Array(n);
+  for (let b = 0, k = 0; b < ROW; b++) for (let a = 0; a < ROW; a++, k++) {
+    const q = onBall(SIDES[side], (i + (a - 1) / PATCH) * part, (j + (b - 1) / PATCH) * part);
+    height[k] = survey(look, q[0], q[1], q[2], depth);
+    large[k] = land.large; fine[k] = land.fine;
+    at[3 * k] = q[0]; at[3 * k + 1] = q[1]; at[3 * k + 2] = q[2];
+  }
+  const slopes = new Float32Array(3 * n);
+  for (let b = 1; b < ROW - 1; b++) for (let a = 1; a < ROW - 1; a++) {
+    const k = b * ROW + a, e = [0, 0, 0], f = [0, 0, 0];
+    for (let c = 0; c < 3; c++) {
+      const point = m => at[3 * m + c] * (1 + Math.max(height[m], floor));
+      e[c] = point(k + 1) - point(k - 1);
+      f[c] = point(k + ROW) - point(k - ROW);
+    }
+    const x = cross(e, f), l = Math.hypot(...x) * Math.sign(x[0] * at[3 * k] + x[1] * at[3 * k + 1] + x[2] * at[3 * k + 2]);
+    for (let c = 0; c < 3; c++) slopes[3 * k + c] = x[c] / l;
+  }
+  const data = new Float32Array(PATCH_FLOATS * n);
+  for (let b = 0, k = 0; b < ROW; b++) for (let a = 0; a < ROW; a++, k++) {
+    const x = Math.max(1, Math.min(ROW - 2, a)), y = Math.max(1, Math.min(ROW - 2, b)), m = y * ROW + x;
+    const drop = x === a && y === b ? 0 : size * 0.05;     // a skirt hides the cracks between patches
+    // Where the patch this one was split from has no point of its own, it draws a straight line instead.
+    const oddX = (x - 1) % 2, oddY = (y - 1) % 2;
+    const p = m + (oddX ? 1 : 0) - (oddY ? ROW : 0), q = m - (oddX ? 1 : 0) + (oddY ? ROW : 0), o = PATCH_FLOATS * k;
+    for (let c = 0; c < 3; c++) {
+      data[o + c] = at[3 * m + c] * (1 - drop) - middle[c];
+      data[o + 4 + c] = slopes[3 * m + c];
+      data[o + 8 + c] = (slopes[3 * p + c] + slopes[3 * q + c]) / 2;
+    }
+    data[o + 3] = large[m];
+    data[o + 7] = height[m];
+    data[o + 11] = (height[p] + height[q]) / 2;
+    data[o + 12] = fine[m];
+  }
+  const rise = Math.max(height[(n - 1) / 2], floor), most = height.reduce((a, b) => Math.max(a, b)), buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return { side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count,
+           peak: Math.max(most, floor), flat: most < -0.0001 && floor === 0 };      // flat: open water, or a lake of lava
+}
+
+let ground = null;                     // the planet that shows its terrain
+function leaveGround() {
+  if (ground) for (const p of ground.patches.values()) discard(p);
+  ground = null;
+}
+function discard(p) {
+  gl.deleteBuffer(p.buffer);
+}
+
+// Choose the patches to draw, and make a few of those that are missing.
+let count = 0;
+function tend(dt) {
+  if (!anchor || !solid(anchor.look) || anchor.ratio > 10) return leaveGround();
+  const { look } = anchor;
+  if (ground && ground.look !== look) leaveGround();
+  if (!ground) ground = { look, patches: new Map(), shown: 0, below: 1 };
+  const view = anchor.local.map(x => x * anchor.ratio), { patches } = ground, missing = [], seen = [];
+  const horizon = Math.acos(Math.min(1, 1 / Math.max(1, anchor.ratio))) + 0.24;
+  const straight = unit(view), low = Math.acos(Math.min(1, 1 / anchor.ratio));
+  const ahead = unsee(pose, [0, 0, 1]), front = axes(look).map(a => dot3(a, ahead));
+  count++;
+  const get = (side, depth, i, j, urgent) => {
+    const key = ((side * 32 + depth) * 2 ** 20 + i) * 2 ** 20 + j, p = patches.get(key);
+    if (p) p.used = count;
+    else {
+      // What the viewer looks at comes first.
+      const q = onBall(SIDES[side], (i + 0.5) / 2 ** depth, (j + 0.5) / 2 ** depth).map((x, k) => x - view[k]);
+      missing.push({ key, side, depth, i, j, urgent: urgent + (dot3(q, front) < 0.5 * Math.hypot(...q) ? 5 : 0) });
+    }
+    return p;
+  };
+  ground.list = [];
+  let closest = Infinity;
+  const visit = p => {
+    const turned = Math.acos(Math.max(-1, Math.min(1, dot3(p.middle, straight)))) - p.size * 0.75;
+    // Nothing is lower than the sea, so there it is known exactly what the horizon hides.
+    if (turned > horizon || level(look) === 0 && turned > low + Math.acos(1 / (1 + p.peak + p.size * 0.02))) return;
+    const gap = Math.hypot(view[0] - p.top[0], view[1] - p.top[1], view[2] - p.top[2]) - p.size * 0.75;
+    if (p.depth < (p.flat ? 10 : DEEPEST) && gap < SPLIT * p.size) {
+      const kids = [];
+      for (let k = 0; k < 4; k++) kids.push(get(p.side, p.depth + 1, p.i * 2 + (k & 1), p.j * 2 + (k >> 1), gap / p.size + p.depth * 0.2));
+      if (kids.every(Boolean)) return kids.forEach(visit);
+    }
+    ground.list.push(p);
+    if (gap < closest) { closest = gap; ground.below = p.flat ? 0 : p.size; }
+  };
+  for (let side = 0; side < 6; side++) { const p = get(side, 0, 0, 0, -9); if (p) seen.push(p); }
+  if (seen.length === 6) seen.forEach(visit);
+
+  const until = performance.now() + 5;
+  missing.sort((a, b) => a.urgent - b.urgent);
+  for (const m of missing) {
+    patches.set(m.key, buildPatch(look, m.side, m.depth, m.i, m.j));
+    if (performance.now() > until) break;
+  }
+  ground.growing = missing.length > 0;
+  if (seen.length === 6 && ground.shown < 1) ground.shown = Math.min(1, ground.shown + dt * 2.5);
+  if (ground.growing || ground.shown < 1) dirty = true;
+  if (patches.size > 1200) for (const [key, p] of patches) if (count - p.used > 20) { discard(p); patches.delete(key); }
+}
+
+// Sets up a program that draws in radii of the planet, on axes that turn along with it.
+const closeUp = (look, turning, sun, light, fade) => ({ p, u }) => {
+  const columns = axes(look);
+  gl.useProgram(p);
+  gl.uniformMatrix3fv(u('turn'), false, columns.flatMap(a => see(turning, a)));
+  gl.uniform2f(u('half_'), W / 2, H / 2);
+  gl.uniform3fv(u('viewer'), anchor.local.map(x => x * anchor.ratio));
+  gl.uniform3fv(u('sun'), columns.map(a => dot3(a, sun)));
+  gl.uniform3fv(u('light'), light);
+  gl.uniform4fv(u('air'), look.air);
+  for (const [name, x] of Object.entries({ focal, fade, pixel: 1 / (focal * dpr), kind: look.kind, seed: look.seed, time: clock % 1000 })) gl.uniform1f(u(name), x);
+  ['low', 'high', 'accent'].forEach((name, i) => gl.uniform3fv(u(name), look.colors[i]));
+  return u;
+};
+function drawGround(turning, sun, light, fade) {
+  const { look } = ground, columns = axes(look), T = columns.flatMap(a => see(turning, a));
+  const view = anchor.local.map(x => x * anchor.ratio), slopeX = W / 2 / focal, slopeY = H / 2 / focal;
+  const above = anchor.ratio > SHELL;
+  const start = closeUp(look, turning, sun, light, fade);
+  const sky = part => {
+    const u = start(skyShell);
+    gl.uniform1f(u('part'), part);
+    gl.uniform1f(u('lowest'), look.kind === ROCK ? 0.97 : 0.998);
+    attach(corners, 2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  const lift = Math.max(anchor.ratio - 1.015, anchor.height, CLEAR / 2), range = [Math.max(0.0000004, lift * 0.45), anchor.ratio + 1.1];
+  const inView = p => {
+    const v = see(T, p.top.map((x, i) => x - view[i])), r = p.size * 0.75 + Math.min(0.03, p.size * 0.5);
+    return v[2] > -r && Math.abs(v[0]) - v[2] * slopeX < r * Math.hypot(1, slopeX) && Math.abs(v[1]) - v[2] * slopeY < r * Math.hypot(1, slopeY);
+  };
+  const place = (u, p) => {
+    gl.uniform3fv(u('middle'), p.middle);
+    gl.uniform3fv(u('offset'), p.middle.map((x, i) => x - view[i]));
+    gl.uniform1f(u('reach'), SPLIT * 2 * p.size);
+    gl.uniform1fv(u('swell'), Array.from({ length: 10 }, (_, i) => {       // where each wave is at the middle of the patch
+      const a = i * 2.4 + 0.7, z = (i * 0.618) % 1 * 1.4 - 0.7, flat = Math.sqrt(1 - z * z);
+      return dot3(p.middle, [Math.cos(a) * flat, z, Math.sin(a) * flat]) * 250000 * 1.62 ** i % (2 * Math.PI);
+    }));
+    let turned = p.middle;
+    gl.uniform3fv(u('base'), GRAINS.flatMap((often, i) => {
+      if (i) turned = see(TWIST, turned);
+      return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
+    }));
+  };
+  let u = start(groundView);
+  gl.uniform2fv(u('range'), range);
+  gl.uniform1f(u('level'), level(look));
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
+  for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
+  const distance = p => Math.hypot(p.top[0] - view[0], p.top[1] - view[1], p.top[2] - view[2]) - p.size;
+  for (const p of ground.list.filter(inView).sort((a, b) => distance(a) - distance(b))) {
+    place(u, p);
+    gl.bindBuffer(gl.ARRAY_BUFFER, p.buffer);
+    [4, 4, 4, 1].forEach((size, i) => gl.vertexAttribPointer(i, size, gl.FLOAT, false, 4 * PATCH_FLOATS, 16 * i));
+    gl.drawElements(gl.TRIANGLES, 6 * (ROW - 1) ** 2, gl.UNSIGNED_SHORT, 0);
+  }
+
+  gl.disableVertexAttribArray(2);
+  gl.disableVertexAttribArray(3);
+  gl.depthRange(1, 1);                 // the sky goes behind everything
+  gl.depthFunc(gl.LEQUAL);
+  if (look.air[3]) sky(above ? 0 : 1);
+  gl.depthFunc(gl.LESS);
+  gl.depthRange(0, 1);
+  gl.disable(gl.DEPTH_TEST);
+  if (above && look.kind === OCEAN) sky(2);
 }
 
 // ---- Drawing: every dot is a point of light, blurred the way a lens would. ----
@@ -469,6 +870,24 @@ const CLOUD = `${NOISE}
     vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); i += 64.0;
     return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
                mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  float cloud(vec3 p) {
+    float sum = 0.0, size = 0.5;
+    for (int i = 0; i < 6; i++) { sum += noise(p) * size; p = p * 2.03 + 7.1; size *= 0.5; }
+    return sum;
+  }`;
+// Noise for planets, from whole numbers only, so that the script can work out the same.
+const SOLID = `
+  float hash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+  vec4 perm(vec4 x) { x -= 289.0 * step(289.0, x); x = (34.0 * x + 1.0) * x; return x - 289.0 * floor((x + 0.5) / 289.0); }
+  float noise(vec3 p) {
+    vec3 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    i -= 289.0 * floor((i + 0.5) / 289.0);
+    vec4 a = perm(perm(vec4(i.x, i.x + 1.0, i.x, i.x + 1.0)) + vec4(i.y, i.y, i.y + 1.0, i.y + 1.0));
+    vec4 v = mix(perm(a + i.z), perm(a + i.z + 1.0), f.z);
+    vec2 w = mix(v.xy, v.zw, f.y);
+    return mix(w.x, w.y, f.x) / 288.0;
   }
   float cloud(vec3 p) {
     float sum = 0.0, size = 0.5;
@@ -537,17 +956,27 @@ const BODY_VS = `
     ray = on / focal;
     gl_Position = vec4(on * vec2(1.0, -1.0) / half_, 0.0, 1.0);
   }`;
+const BANDS = `
+  uniform vec3 low, high, accent; uniform float seed;
+  vec3 bands(vec3 q) {
+    float swirl = cloud(q * vec3(2.5, 7.0, 2.5) + seed) - 0.5;
+    float band = noise(vec3(seed, q.y * 7.0 + swirl * 1.3, 3.0)) * 0.65 + noise(vec3(seed, q.y * 19.0 + swirl * 2.5, 9.0)) * 0.35;
+    vec3 c = mix(low, high, smoothstep(0.25, 0.75, band + swirl * 0.25));
+    vec2 eye = vec2(q.x, (q.y - 0.32) * 2.2);
+    return q.z > 0.0 ? mix(c, accent, smoothstep(0.24, 0.12, length(eye) + swirl * 0.1) * 0.8) : c;
+  }`;
 const BODY_FS = `
   precision highp float;
-  varying vec2 ray; uniform vec3 ball, sun, light, low, high, accent; uniform mat3 frame;
-  uniform vec2 ring; uniform float grain, kind, seed, fade; ${CLOUD}
+  varying vec2 ray; uniform vec3 ball, sun, light; uniform mat3 frame;
+  uniform vec4 around; uniform vec2 ring; uniform float grain, kind, fade; ${SOLID} ${BANDS}
   void main() {
     vec3 d = normalize(vec3(ray, 1.0));
     float t = dot(d, ball);
-    if (t < 0.0) discard;
+    if (t < 0.0 && (kind < 2.5 || kind > 3.5)) discard;
+    bool within = t < 0.0 || dot(ball, ball) < 1.0;    // nothing of the planet to see this way, but its ring can be overhead
     vec3 p = d * t - ball;                             // where the line of sight comes closest
     float r = length(p), h = sqrt(max(0.0, 1.0 - r * r));
-    float cover = clamp((1.0 - r) / grain + 0.5, 0.0, 1.0);
+    float cover = within ? 0.0 : clamp((1.0 - r) / grain + 0.5, 0.0, 1.0);
     vec3 n = normalize(p - d * h), q = n * frame;      // on the surface, and on its map
 
     if (kind < 0.5) {
@@ -566,11 +995,11 @@ const BODY_FS = `
 
     if (ring.y == 0.0 && r > 1.2 + grain) discard;
     float day = dot(n, sun), lit = smoothstep(-0.08, 1.0, day), shine = 0.0;
-    vec3 c, own = vec3(0.0), air = vec3(0.0);
+    vec3 c, own = vec3(0.0), air = around.rgb * around.a;
     if (cover == 0.0) {                                // only air, or the ring
       c = vec3(0.0);
-      if (kind > 1.5 && kind < 2.5) air = vec3(0.25, 0.5, 1.0);
-      else if (kind > 2.5 && kind < 3.5) air = high * 0.4;
+      if (kind > 2.5 && kind < 3.5) air = high * 0.4;
+      air *= smoothstep(-0.5, 0.3, t);
     } else if (kind < 1.5) {                           // rock and ice
       float g = cloud(q * 3.0 + seed), fine = cloud(q * 11.0 + seed);
       c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + fine * 0.3));
@@ -584,13 +1013,8 @@ const BODY_FS = `
       float white = smoothstep(0.50, 0.70, cloud(q * vec3(3.0, 5.0, 3.0) + seed + 17.0));
       c = mix(c, vec3(0.9), white * 0.9);
       shine = (1.0 - land) * (1.0 - ice) * (1.0 - white);
-      air = vec3(0.25, 0.5, 1.0);
     } else if (kind < 3.5) {                           // bands of gas, and a storm
-      float swirl = cloud(q * vec3(2.5, 7.0, 2.5) + seed) - 0.5;
-      float band = noise(vec3(seed, q.y * 7.0 + swirl * 1.3, 3.0)) * 0.65 + noise(vec3(seed, q.y * 19.0 + swirl * 2.5, 9.0)) * 0.35;
-      c = mix(low, high, smoothstep(0.25, 0.75, band + swirl * 0.25));
-      vec2 eye = vec2(q.x, (q.y - 0.32) * 2.2);
-      if (q.z > 0.0) c = mix(c, accent, smoothstep(0.24, 0.12, length(eye) + swirl * 0.1) * 0.8);
+      c = bands(q);
       air = high * 0.4;
     } else {                                           // a crust with glowing cracks
       float g = cloud(q * 3.0 + seed), crack = 1.0 - abs(cloud(q * 4.0 + seed + 5.0) - 0.48) * 14.0;
@@ -620,10 +1044,248 @@ const BODY_FS = `
       float behind = dot(x, sun), dark = behind < 0.0 ? smoothstep(1.03, 0.97, length(x - sun * behind)) : 0.0;
       if (k > 0.0) {
         vec4 dust = vec4(sqrt(mix(high, vec3(0.8, 0.75, 0.7), 0.5) * warm * (1.0 - 0.95 * dark)) * 0.85, 1.0) * a * 0.85;
-        all = k < t ? dust + all * (1.0 - dust.a) : all + dust * (1.0 - all.a);
+        all = k < t && !within ? dust + all * (1.0 - dust.a) : all + dust * (1.0 - all.a);
       }
     }
     gl_FragColor = all * fade;
+  }`;
+// ---- Shaders for the ground. Places are in radii of the planet, as seen from its own axes. ----
+
+const SHELL = 1.011;                   // how high the clouds are
+const AIR = `
+  uniform vec3 viewer, sun, light; uniform vec4 air;   // air: its colour, and how much there is
+  // Sunlight at a place where the sun stands this high: gone at night, and red at dusk.
+  vec3 dusk(float high) {
+    return mix(vec3(1.0, 0.42, 0.16), vec3(1.0), smoothstep(-0.02, 0.3, high)) * smoothstep(-0.16, 0.12, high);
+  }
+  // Light scattered by the air between the viewer and this far along the line of sight.
+  vec4 haze(vec3 d, float end, float thick) {
+    float b = dot(viewer, d), s = b * b - dot(viewer, viewer) + 1.0404;
+    if (s <= 0.0 || air.a == 0.0) return vec4(0.0);
+    s = sqrt(s);
+    float from = max(-b - s, 0.0), piece = (min(s - b, end) - from) / 6.0, sum = 0.0;
+    if (piece <= 0.0) return vec4(0.0);
+    vec3 glow = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+      vec3 p = viewer + d * (from + piece * (float(i) + 0.5));
+      float r = length(p), much = exp((1.0 - r) / 0.004) * piece;
+      sum += much;
+      glow += much * dusk(dot(p, sun) / r);
+    }
+    glow /= max(sum, 1e-7);
+    return vec4(glow * (air.rgb * 0.9 + 0.35 * pow(max(dot(d, sun), 0.0), 20.0)), 1.0 - exp(-sum * thick * air.a));
+  }`;
+// The sky seen from below, or the rim of air and the clouds seen from above.
+const SHELL_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform float focal, fade, seed, part, kind, time, lowest; ${SOLID} ${AIR}
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
+    float b = dot(viewer, d), square = dot(viewer, viewer), hit = b * b - square + lowest * lowest;   // lowest: below all the land, so the sky meets it
+    bool down = b < 0.0 && hit > 0.0;
+    vec4 all = vec4(0.0);
+    if (part < 1.5) {
+      vec4 h = haze(d, down ? -b - sqrt(hit) : 100.0, down ? 10.0 : 300.0);
+      h.a *= clamp(0.1 + 1.8 * max(h.r, max(h.g, h.b)), 0.0, 1.0);      // at night the stars come through
+      all = vec4(sqrt(1.0 - exp(-h.rgb * 1.5)), 1.0) * h.a;
+    }
+    float s = b * b - square + ${SHELL * SHELL};
+    if (part > 0.5 && kind > 1.5 && kind < 2.5 && s > 0.0 && (part < 1.5 ? !down : b < 0.0)) {
+      float t = part < 1.5 ? sqrt(s) - b : -b - sqrt(s);
+      vec3 q = (viewer + d * t) / ${SHELL};
+      float white = cloud(q * vec3(3.0, 5.0, 3.0) + seed + 17.0);
+      if (t < 0.5) white += ((noise(q * 190.0 + time * 0.02) - 0.5) * 0.08 + (noise(q * 470.0) - 0.5) * 0.05 + (noise(q * 1200.0) - 0.5) * 0.03 + (noise(q * 3100.0) - 0.5) * 0.02) * smoothstep(0.5, 0.15, t);
+      white = smoothstep(0.50, 0.70, white) * 0.9;
+      vec3 c = mix(vec3(1.0), light, 0.4) * dusk(dot(q, sun)) * (part < 1.5 ? 1.15 - 0.55 * white : 1.4) + 0.015;
+      float veil = part < 1.5 ? exp(-t * 4.0) : 1.0;
+      vec4 puff = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * white * veil * smoothstep(0.0, 0.003, t);
+      all = puff + all * (1.0 - puff.a);
+    }
+    all.rgb += (hash(gl_FragCoord.xyx) - 0.5) / 255.0 * step(0.01, all.a);
+    gl_FragColor = all * fade;
+  }`;
+const PLACE = `
+  uniform mat3 turn; uniform vec3 middle, offset; uniform vec2 half_, range; uniform float focal, reach;
+  vec4 onScreen(vec3 way) {
+    vec3 p = turn * way;
+    float deep = ((range.y + range.x) * p.z - 2.0 * range.x * range.y) / (range.y - range.x);
+    return vec4(p.xy * vec2(1.0, -1.0) * focal / half_, deep, p.z);
+  }`;
+// Inside a gas planet: decks of cloud below each other, with haze in between that thickens with depth.
+const GAS_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform float focal, fade, pixel, time; ${SOLID} ${BANDS} ${AIR}
+  const mat3 TWIST = mat3(${TWIST.map(v => v.toFixed(9))});
+  float billows(vec3 q, float px, float shift) {
+    float sum = 0.5, size = 0.5, often = 30.0;
+    vec3 p = q * vec3(1.0, 1.9, 1.0);                  // drawn out along the winds
+    for (int i = 0; i < 5; i++) {
+      if (px * often > 0.5) break;
+      vec3 x = p * often + shift + vec3(time * 0.289, 0.0, 0.0);
+      x += 0.2 * sin(x.yzx * 1.695797);
+      sum += (noise(x) - 0.5) * size * smoothstep(0.5, 0.15, px * often);
+      p = TWIST * p; often *= 3.1; size *= 0.62;
+    }
+    return sum;
+  }
+  // How deep it is dark, and how thick the haze.
+  float dim(float r) { return exp(-max(0.0, 1.0 - r) * 78.0); }
+  float thick(float r) { float down = max(0.0, 1.0 - r); return r > 1.0 ? 27.0 * exp((1.0 - r) * 780.0) : 27.0 + 9900.0 * down; }
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
+    float R = length(viewer), b = dot(viewer, d), least = R * R - b * b;       // the square of how close it comes to the middle
+    vec3 warm = mix(vec3(1.0), light, 0.5), sum = vec3(0.0), tint = vec3(-1.0);
+    float clear = 1.0, last = 0.0, toSun = pow(max(dot(d, sun), 0.0), 12.0);
+    for (int i = 0; i < 9; i++) {                      // the decks below, going down, and then those above, going up
+      bool under = i < 4;
+      float k = under ? float(i) : float(8 - i), level = 1.0 - 0.005 * k, s = level * level - least, t;
+      bool end = i == 8;
+      if (end) { level = 1.012; s = level * level - least; }
+      if (under ? level > R || b > 0.0 || s < 0.0 : level < R && !end || s < 0.0) continue;
+      t = under ? -b - sqrt(s) : -b + sqrt(s);
+      if (t <= last) continue;
+      // Haze on the way there.
+      vec3 middle = viewer + d * mix(last, t, 0.5);
+      float r = length(middle), day = dot(middle, sun) / r;
+      float veil = 1.0 - exp(-(t - last) * thick(r)
+        - (last == 0.0 ? 0.9 * (exp(-pow((R - 1.0) / 0.0012, 2.0)) + exp(-pow((R - 0.995) / 0.0012, 2.0)) + exp(-pow((R - 0.99) / 0.0012, 2.0)) + exp(-pow((R - 0.985) / 0.0012, 2.0))) * smoothstep(0.0, 0.007, t) : 0.0));
+      if (tint.x < 0.0) tint = bands(normalize(viewer + d * t));
+      vec3 lit = warm * dusk(day) * dim(r);
+      sum += clear * veil * mix(tint, high, 0.35) * lit * (0.75 + 1.3 * toSun);
+      clear *= 1.0 - veil;
+      last = t;
+      if (clear < 0.02) break;
+      if (end) break;
+      // The deck itself, with its hollows darker and its sunny sides brighter.
+      vec3 q = (viewer + d * t) / level;
+      float slant = max(abs(dot(q, d)), 0.12), px = t * pixel / slant, puff = billows(q, px, seed + 17.0 * k);
+      float relief = puff - billows(q + sun * 0.002, max(px, 0.0012), seed + 17.0 * k);
+      float some = under && k == 0.0 ? mix(1.0, smoothstep(0.30, 0.52, puff), smoothstep(0.25, 0.08, t)) : smoothstep(0.40, 0.62, puff);
+      some *= smoothstep(0.0, 0.0013, t) * smoothstep(0.0, 0.001, abs(R - level)) * (under ? 1.0 : 0.8);
+      float sunny = dot(q, sun), shade = (under ? 0.62 + 0.76 * smoothstep(0.25, 0.8, puff) : 0.75) * clamp(1.0 + 1.6 * relief, 0.5, 1.6);
+      vec3 c = tint * warm * (smoothstep(-0.08, 1.0, sunny) * 1.7 * dim(level) * mix(1.0, shade, smoothstep(0.5, 0.15, t)) + 0.012);
+      sum += clear * some * c;
+      clear *= 1.0 - some;
+    }
+    // Whatever is left on the way down is lost in the dark.
+    if (b < 0.0 && least < 0.9) clear = 0.0;
+    float a = 1.0 - clear;
+    vec3 c = sqrt(1.0 - exp(-sum / max(a, 0.001) * 1.3)) * a;
+    c += (hash(gl_FragCoord.xyx) - 0.5) / 255.0 * step(0.01, a);
+    gl_FragColor = vec4(c, a) * fade;
+  }`;
+const GROUND_VS = `
+  attribute vec4 at, glow, coarse; attribute float extra;   // place and noise; slope and height; both again, before splitting
+  ${PLACE} uniform float level;
+  varying vec3 way, q, slope, near; varying vec3 data;
+  void main() {
+    q = middle + at.xyz;
+    near = at.xyz;
+    float gone = smoothstep(0.62, 0.95, length(offset + at.xyz + q * max(glow.w, level)) / reach);
+    float height = mix(glow.w, coarse.w, gone);
+    way = offset + at.xyz + q * max(height, level);
+    slope = mix(glow.xyz, coarse.xyz, gone);
+    data = vec3(at.w, height, extra);
+    gl_Position = onScreen(way);
+  }`;
+// base: where the middle of the patch is in each of the fine noises.
+const GROUND_FS = `
+  precision highp float;
+  varying vec3 way, q, slope, near; varying vec3 data;
+  uniform vec3 low, high, accent, base[9]; uniform float swell[10]; uniform float kind, seed, pixel, fade, time; ${SOLID} ${AIR}
+  float px;
+  // Directions that share no pattern.
+  vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
+  vec3 turned[9];
+  float grain(vec3 from, float often, vec3 near) {
+    if (px * often > 0.35) return 0.0;
+    vec3 p = from + near * often;
+    p += 0.2 * sin(p.yzx * 1.695797);                 // bend the grid, or its squares show. 78 waves fit in the 289 after which the noise repeats.
+    return (noise(p) - 0.5) * smoothstep(0.35, 0.1, px * often);
+  }
+  void main() {
+    float away = length(way), g = data.x, h = data.y;
+    vec3 d = way / away, up = normalize(q), n = normalize(slope), c, own = vec3(0.0);
+    px = away * pixel;
+    turned[0] = near;
+    mat3 twist = mat3(${TWIST.map(v => v.toFixed(9))});
+    turned[1] = twist * turned[0]; turned[2] = twist * turned[1]; turned[3] = twist * turned[2];
+    if (px < 0.000004) { turned[4] = twist * turned[3]; turned[5] = twist * turned[4]; turned[6] = twist * turned[5]; turned[7] = twist * turned[6]; turned[8] = twist * turned[7]; }
+    else turned[4] = turned[5] = turned[6] = turned[7] = turned[8] = near;    // too far away for these to show
+    float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), rough = 0.0;
+    if (kind < 1.5 || kind > 2.5 || h > -0.0002)       // not needed for deep water
+      rough = 0.8 * grain(base[0], 170.0, turned[0]) + 0.8 * grain(base[1], 830.0, turned[1]) + 0.7 * grain(base[2], 4100.0, turned[2]) + 0.6 * grain(base[3], 19000.0, turned[3])
+        + 0.6 * grain(base[4], 90000.0, turned[4]) + 0.6 * grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6]) + 0.5 * grain(base[7], 9000000.0, turned[7]) + 0.4 * grain(base[8], 42000000.0, turned[8]);
+    float mirror = 0.0, blur = 0.0, sunny = dot(up, sun);
+    if (kind < 1.5) {                                  // rock and ice
+      c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + data.z * 0.3 + rough * 0.12));
+      c = mix(c, accent, smoothstep(0.80, 0.90, abs(up.y) + 0.25 * (g - 0.5)) * 0.8);
+      c *= 1.0 - 0.45 * smoothstep(0.62, 0.72, noise(q * 8.0 + seed));
+      c = mix(c, low * 0.8 + 0.05, steep * 0.6) * (1.0 + 0.7 * rough);
+    } else if (kind < 2.5) {
+      float ice = smoothstep(0.80, 0.85, abs(up.y) + 0.3 * (g - 0.5));
+      // A less even waterline than the triangles of the ground would give.
+      h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * 0.0000004 * smoothstep(0.0000016, 0.0, abs(h));
+      if (h > 0.0) {
+        c = mix(high, accent, smoothstep(0.52, 0.68, g + rough * 0.06));
+        c = mix(c, mix(vec3(0.72, 0.62, 0.42), accent, 0.25), smoothstep(0.00001, 0.000005, h + rough * 0.000003))
+          * (1.0 - 0.35 * smoothstep(0.0000004, 0.00000005, h));       // a beach
+        c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice));                                  // bare rock
+        c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(0.0032, 0.0043, h + rough * 0.0007) * (1.0 - 0.75 * steep));     // snow
+        c = mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
+      } else {
+        n = up;
+        mirror = 1.0 - ice;
+        // Waves of many lengths in many directions. Those too small to see make the surface rougher instead.
+        float gusts = grain(base[2] - time * 0.03, 4100.0, turned[2]), wind = 0.35 + 0.9 * (0.5 + grain(base[1] + time * 0.01, 830.0, turned[1])) * (0.5 + gusts);
+        vec3 bend = vec3(noise(base[4] + turned[4] * 90000.0), noise(base[4] + turned[4] * 90000.0 + 40.0), 0.0) * 2.5 * step(px, 0.000004) + 9.0 * grain(base[3], 19000.0, turned[3]);
+        for (int i = 0; i < 10; i++) {
+          float k = 250000.0 * pow(1.62, float(i)), seen = smoothstep(0.8, 0.12, k * px * 1.5), steepness = 0.13 * wind;
+          vec3 to = heading(i);
+          if (seen > 0.0) {
+            float a = swell[i] + dot(near, to) * k + bend.x + bend.y * float(i) * 0.4 - time * 0.55 * pow(1.27, float(i));
+            n -= (to - up * dot(to, up)) * cos(a) * exp(sin(a) - 1.0) * 1.6 * steepness * seen;
+          }
+          blur += steepness * steepness * (1.0 - seen * seen) * 0.35;
+        }
+        n = normalize(n);
+        // Light fades on its way through the water: red first, blue last.
+        vec3 through = exp(h * 30000.0 * vec3(3.0, 1.0, 0.8) - vec3(0.25, 0.05, 0.03)), bed = mix(vec3(0.50, 0.43, 0.30), accent, 0.2) * (1.0 + 0.25 * rough);
+        c = mix(low * 0.42 + vec3(0.0, 0.006, 0.010), bed * 0.8, through);
+        if (h > -0.0000003 && px < 0.0000001) {          // foam, along the shore only
+          float wash = sin(-h * 10000000.0 + time * 0.9 + 5.0 * noise(base[5] + turned[5] * 430000.0));
+          float froth = smoothstep(0.35, 0.75, noise(base[6] + turned[6] * 2000000.0 + time * 0.2) * 0.6 + noise(base[7] + turned[7] * 9000000.0) * 0.4 + 0.25 * wash);
+          c = mix(c, vec3(0.75), froth * smoothstep(0.0000003, 0.0, -h) * smoothstep(0.0000001, 0.00000002, px) * 0.6);
+        }
+        c = mix(c, vec3(0.85, 0.9, 0.95), ice);
+      }
+    } else {                                           // a crust with rivers of lava
+      float crack = 1.0 - abs(data.z - 0.48) * 14.0;
+      c = mix(low, high, g + rough * 0.5) * (1.0 + rough);
+      own = accent * (pow(max(crack, 0.0), 2.0) + 0.5 * smoothstep(0.58, 0.72, g) * smoothstep(0.0010, 0.0, h)) * 1.3;
+      if (h > 0.0) own *= 0.25 + 0.75 * smoothstep(0.0001, 0.0, h);
+      else {
+        n = up;
+        float crust = noise(q * 240.0 + vec3(time * 0.02)) * 0.45 + noise(base[2] + turned[2] * 4100.0 - vec3(time * 0.08)) * 0.35 + 0.1 + grain(base[3], 19000.0, turned[3]) * 0.4 + grain(base[4], 90000.0, turned[4]) * 0.4 + grain(base[5], 430000.0, turned[5]) * 0.4;
+        own = accent * mix(1.0, mix(0.25, 2.2, smoothstep(0.35, 0.65, crust)), smoothstep(0.7, 0.2, px * 240.0));
+      }
+    }
+    vec3 warm = mix(vec3(1.0), light, 0.5) * mix(vec3(smoothstep(-0.1, 0.1, sunny)), dusk(sunny), min(1.0, air.a * 2.0));
+    vec3 above = air.rgb * air.a * dusk(sunny);
+    c = c * (warm * smoothstep(-0.08, 1.0, dot(n, sun)) * 1.7 + above * 0.3 + vec3(0.045, 0.055, 0.08)) + own;
+    if (mirror > 0.0) {
+      float facing = max(dot(n, -d), 0.0), shine = mirror * (0.02 + 0.98 * pow(1.0 - facing, 5.0) / (1.0 + 14.0 * sqrt(blur)));
+      vec3 back = reflect(d, n), half_way = normalize(sun - d);
+      float high_ = abs(dot(back, up)), tilt = max(dot(n, half_way), 0.001), spread = 0.003 + blur;
+      // The sky it reflects is brighter near the horizon.
+      vec3 mirrored = above * mix(0.95, 0.42, sqrt(high_)) + 0.006;
+      c = mix(c, mirrored, shine);
+      float glint = exp((1.0 - 1.0 / (tilt * tilt)) / (2.0 * spread)) / (12.6 * spread) * (0.02 + 0.98 * pow(1.0 - max(dot(half_way, -d), 0.0), 5.0));
+      c += warm * min(glint * smoothstep(-0.02, 0.1, sunny), 2.0) * mirror;
+    }
+    vec4 veil = haze(d, away, 10.0);
+    c = mix(c, veil.rgb, veil.a);
+    gl_FragColor = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * fade;
   }`;
 function drawSystems(turning) {
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -647,23 +1309,42 @@ function drawSystems(turning) {
     one('focal', focal);
     one('fade', fade);
     three('light', d.color.slice(0, 3));
-    const order = bodies.map(b => ({ ...b, c: seen(b.at) })).sort((a, b) => Math.hypot(...b.c) - Math.hypot(...a.c));
-    for (const { look, at, r, c } of order) {
-      const pixel = Math.hypot(...c) / (focal * dpr), size = Math.max(r, pixel * 0.8);    // never too small to see
-      const spot = spotOf(c, size * (look.kind === STAR ? 7 : Math.max(1.15, look.ring[1])));
-      if (!spot) continue;
-      const a = look.phase + look.spin * clock, [u, v] = look.sides, cos = Math.cos(a), sin = Math.sin(a);
+    const paint = (look, r, c, spot, pixel, size, toSun) => {
       three('spot', spot);
       three('ball', c.map(x => x / size));
-      three('sun', look.kind === STAR ? [0, 0, 1] : unit(see(turning, at.map((x, i) => bodies[0].at[i] - x))));
+      three('sun', look.kind === STAR ? toSun : see(turning, toSun));
       ['low', 'high', 'accent'].forEach((name, i) => three(name, look.colors[i].slice(0, 3)));
-      gl.uniformMatrix3fv(bodyView.u('frame'), false, [...see(turning, u.map((x, i) => x * cos + v[i] * sin)),
-        ...see(turning, look.pole), ...see(turning, v.map((x, i) => x * cos - u[i] * sin))]);
+      gl.uniformMatrix3fv(bodyView.u('frame'), false, axes(look).flatMap(a => see(turning, a)));
       gl.uniform2fv(bodyView.u('ring'), look.ring);
+      gl.uniform4fv(bodyView.u('around'), look.air);
       one('grain', pixel / size);
       one('kind', look.kind);
       one('seed', look.seed);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    const order = bodies.map(b => ({ ...b, c: seen(b.at) })).sort((a, b) => Math.hypot(...b.c) - Math.hypot(...a.c));
+    for (const { look, at, r, c } of order) {
+      const pixel = Math.hypot(...c) / (focal * dpr), size = Math.max(r, pixel * 0.8);    // never too small to see
+      let shown = 0;
+      if (ground && ground.look === look) {
+        shown = ground.shown * (1 - smooth(6, 9, anchor.ratio));
+      }
+      const spot = shown < 1 && spotOf(c, size * (look.kind === STAR ? 7 : Math.max(1.15, look.ring[1])));
+      const toSun = look.kind === STAR ? [0, 0, 1] : unit(at.map((x, i) => bodies[0].at[i] - x));
+      if (spot) paint(look, r, c, spot, pixel, size, toSun);
+      const sunk = look.kind === GIANT && anchor && anchor.look === look ? 1 - smooth(1.15, 1.3, anchor.ratio) : 0;
+      if (sunk) {
+        closeUp(look, turning, toSun, d.color.slice(0, 3), fade * sunk)(gasView);
+        attach(corners, 2);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.useProgram(bodyView.p);
+        attach(square, 2);
+      }
+      if (shown) {
+        drawGround(turning, toSun, d.color.slice(0, 3), fade * shown);
+        gl.useProgram(bodyView.p);
+        attach(square, 2);
+      }
     }
   }
   gl.blendFunc(gl.ONE, gl.ONE);
@@ -677,8 +1358,7 @@ function program(vs, fs) {
     gl.compileShader(s);
     gl.attachShader(p, s);
   }
-  gl.bindAttribLocation(p, 0, 'at');
-  gl.bindAttribLocation(p, 1, 'glow');
+  ['at', 'glow', 'coarse', 'extra'].forEach((name, i) => gl.bindAttribLocation(p, i, name));
   gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS))
     throw new Error([gl.getProgramInfoLog(p), ...gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s))].join('\n'));
@@ -686,7 +1366,7 @@ function program(vs, fs) {
   return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
 }
 
-let points, haze, skyView, holeView, bodyView, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
@@ -697,6 +1377,15 @@ function prepare() {
   skyView = program(FULL_VS, SKY_FS);
   holeView = program(FULL_VS, HOLE_FS);
   bodyView = program(BODY_VS, BODY_FS);
+  skyShell = program(FULL_VS, SHELL_FS);
+  gasView = program(FULL_VS, GAS_FS);
+  groundView = program(GROUND_VS, GROUND_FS);
+  grid = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint16Array.from({ length: 6 * (ROW - 1) ** 2 }, (_, i) => {
+    const square = Math.floor(i / 6), corner = Math.floor(square / (ROW - 1)) * ROW + square % (ROW - 1);
+    return corner + [0, 1, ROW, 1, ROW + 1, ROW][i % 6];
+  }), gl.STATIC_DRAW);
   [square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer] = Array.from({ length: 6 }, () => gl.createBuffer());
   for (const [buffer, count] of [[wordBuffer, MAX_SETTLED], [hazeBuffer, Math.ceil(MAX_SETTLED / PUFF_EVERY)]]) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -773,7 +1462,6 @@ function store() {
 
 function draw() {
   store();
-  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
   const turning = view(), middle = centred(turning);
   let lens = [0, 0, 0], centre;
   if (hole && hole.size > 0.5) {
@@ -807,7 +1495,7 @@ function draw() {
   attach(hazeBuffer);
   gl.drawArrays(gl.POINTS, 0, hole ? hole.puffs : Math.ceil(stored / PUFF_EVERY));
 
-  const range = Math.abs(sy * cp) * word.w + Math.abs(cy * cp) * word.d + Math.abs(sp) * word.h;
+  const range = Math.abs(turning[2]) * word.w + Math.abs(turning[5]) * word.h + Math.abs(turning[8]) * word.d;
   const dots = { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, focal, range, near: hole ? radius : horizon };
   use(points, dots);
   attach(wordBuffer);
@@ -862,6 +1550,28 @@ function draw() {
   flush();
 }
 
+function sharpen(to) {
+  sharp = to;
+  dpr = Math.min(devicePixelRatio || 1, 2) * sharp;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+}
+// Every so often, see how fast a landscape is drawn. If fewer pixels do not help, bring them back.
+function keepPace(seconds) {
+  if (!ground && !(anchor && anchor.look.kind === GIANT && anchor.ratio < 1.3)) {
+    if (sharp < 1) sharpen(1);
+    return void (pace = { frames: 0, time: 0 });
+  }
+  if (still.matches || pace.settled || ground && ground.growing || seconds > 0.25) return;
+  pace.time += seconds;
+  if (++pace.frames < 40) return;
+  const mean = pace.time / pace.frames;
+  pace.frames = pace.time = 0;
+  if (pace.before && mean > pace.before * 0.92) { sharpen(sharp / 0.8); pace.settled = true; }
+  else if (mean > 0.022 && dpr * 0.8 >= 0.75) { pace.before = mean; sharpen(sharp * 0.8); }
+  else pace.before = 0;
+}
+
 const resting = () => performance.now() - touched > REST_AFTER * 1000;
 
 // Draw only while there is something to see: smoothly while the view is being
@@ -870,6 +1580,7 @@ function frame(now) {
   const busy = drag || spinning() || moving() || hole;
   if (now - last < 1000 / (busy || nearby.length ? 60 : 30) - 3) return void requestAnimationFrame(frame);
   const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
+  keepPace((now - last) / 1000);
   last = now;
   turn(dt);
   fly(dt);
@@ -877,6 +1588,8 @@ function frame(now) {
   if (dt) tapped.clear();
   if (!still.matches) rain(dt);
   explore();
+  tend(dt);
+  if (ground && ground.growing) settling = true;
   if (!still.matches || dirty) draw();
   dirty = false;
   awake = still.matches ? !!(drag || spinning() || moving()) : !(resting() && !busy && !falling.length && !fresh.length);
@@ -892,10 +1605,18 @@ function wake() {
 }
 
 // The rotation that takes the word to what the viewer sees, column by column.
-function view() {
+const view = () => flying ? pose : angles(yaw, pitch);
+function angles(yaw, pitch) {
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
   return [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
 }
+function rotation([x, y, z], angle) {
+  const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+  return [t * x * x + c, t * x * y + s * z, t * x * z - s * y, t * x * y - s * z, t * y * y + c, t * y * z + s * x,
+          t * x * z + s * y, t * y * z - s * x, t * z * z + c];
+}
+const times = (a, b) => [...see(a, b.slice(0, 3)), ...see(a, b.slice(3, 6)), ...see(a, b.slice(6, 9))];
+const turnedBack = m => [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
 const centred = m => flying ? see(m, eye).map(v => -v) : [0, 0, focal];
 const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const see = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2]);
