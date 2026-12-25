@@ -19,6 +19,12 @@
       padding: 12px; font: 14px system-ui, sans-serif; color: #7f8aa0; text-decoration: none; transition: color 0.2s; }
   a:hover, a:focus-visible { color: #fff; }
   a:focus-visible { outline: 1px solid; outline-offset: -4px; }
+  p { display: none; }
+  @media (hover: hover) and (pointer: fine) {
+    .live p { display: block; position: fixed; left: 8px; bottom: 6px; margin: 0; padding: 12px; font: 14px system-ui, sans-serif;
+        color: #7f8aa0; pointer-events: none; visibility: hidden; animation: hint 9s 2s; }
+  }
+  @keyframes hint { 0%, 100% { opacity: 0; visibility: visible; } 12%, 85% { opacity: 1; visibility: visible; } }
 </style>
 </head>
 <body>
@@ -26,16 +32,21 @@
 <h1><svg role="img" aria-label="Carlo" viewBox="55 -1497 4934 1528"><path d="M1278 -147Q1178 -61 1054 -15Q930 31 797 31Q695 31 600 4Q506 -22 424 -70Q341 -119 273 -187Q205 -255 156 -338Q108 -420 82 -514Q55 -609 55 -711Q55 -813 82 -908Q108 -1003 156 -1086Q205 -1168 273 -1236Q341 -1304 424 -1352Q506 -1401 600 -1428Q695 -1454 797 -1454Q930 -1454 1054 -1408Q1178 -1363 1278 -1276L1126 -1026Q1063 -1094 977 -1130Q891 -1167 797 -1167Q702 -1167 619 -1131Q536 -1095 474 -1034Q412 -972 376 -888Q340 -805 340 -711Q340 -617 376 -534Q412 -452 474 -390Q536 -328 619 -292Q702 -256 797 -256Q891 -256 977 -292Q1063 -329 1126 -397ZM2415 0H2349L2243 -147Q2204 -112 2160 -82Q2117 -51 2069 -28Q2021 -6 1970 7Q1920 20 1868 20Q1755 20 1656 -18Q1556 -56 1482 -128Q1407 -201 1364 -306Q1321 -411 1321 -545Q1321 -670 1364 -774Q1407 -879 1482 -954Q1556 -1029 1656 -1070Q1755 -1112 1868 -1112Q1920 -1112 1971 -1099Q2022 -1086 2070 -1063Q2118 -1040 2162 -1009Q2205 -978 2243 -942L2349 -1069H2415ZM2140 -545Q2140 -601 2118 -654Q2097 -706 2060 -746Q2023 -787 1974 -812Q1924 -836 1868 -836Q1812 -836 1762 -817Q1713 -798 1676 -761Q1640 -724 1619 -670Q1598 -615 1598 -545Q1598 -475 1619 -420Q1640 -366 1676 -329Q1713 -292 1762 -273Q1812 -254 1868 -254Q1924 -254 1974 -278Q2023 -303 2060 -344Q2097 -384 2118 -436Q2140 -489 2140 -545ZM2896 0H2623V-1071H2689L2779 -944Q2845 -1004 2929 -1036Q3013 -1069 3103 -1069H3344V-797H3103Q3060 -797 3022 -781Q2984 -765 2956 -737Q2928 -709 2912 -671Q2896 -633 2896 -590ZM3746 0H3471V-1497H3746ZM4989 -545Q4989 -425 4946 -322Q4903 -218 4829 -142Q4755 -67 4656 -24Q4556 20 4442 20Q4329 20 4230 -24Q4130 -67 4056 -142Q3981 -218 3938 -322Q3895 -425 3895 -545Q3895 -667 3938 -771Q3981 -875 4056 -950Q4130 -1026 4230 -1069Q4329 -1112 4442 -1112Q4556 -1112 4656 -1072Q4755 -1031 4829 -956Q4903 -882 4946 -778Q4989 -673 4989 -545ZM4714 -545Q4714 -611 4692 -664Q4671 -718 4634 -756Q4597 -795 4548 -816Q4498 -836 4442 -836Q4386 -836 4336 -816Q4287 -795 4250 -756Q4214 -718 4193 -664Q4172 -611 4172 -545Q4172 -483 4193 -430Q4214 -377 4250 -338Q4287 -299 4336 -276Q4386 -254 4442 -254Q4498 -254 4548 -275Q4597 -296 4634 -334Q4671 -372 4692 -426Q4714 -480 4714 -545Z"/></svg></h1>
 <canvas aria-hidden="true"></canvas>
 <a href="https://www.linkedin.com/in/carlocriniti" rel="me">LinkedIn</a>
+<p aria-hidden="true"><span>WASD</span> to fly, R to return</p>
 <script>
 // Monte Carlo in 3D: random dots rain down, and the ones that land inside
 // invisible solid letters light up as stars. Drag (or use the arrow keys) to look
 // around; click, tap or press space to open a black hole that swallows the word.
+// W, A, S and D fly, E and Q rise and sink, shift goes faster, and R flies back.
+// Up close, every star turns out to have planets of its own.
 const DOTS_PER_SECOND = 1500;
 const AIMED = 0.8;         // share of dots aimed at the space around the word
 const MAX_SETTLED = 6000;
 const THICKNESS = 0.2;     // depth of the letters, relative to their height
 const RAIN_LIGHT = 0.2;    // brightness of the falling dots
 const SKY_STARS = 45000;   // all around the viewer; about 1 in 15 is in view
+const SYSTEMS = 60;        // how many of the nearest stars show their planets
+const START = { yaw: 0.22, pitch: 0.1 };
 const REST_AFTER = 60;     // seconds without input before the page stops drawing altogether
 
 const canvas = document.querySelector('canvas');
@@ -59,15 +70,22 @@ const magnitude = (faintest, brightest, slope) =>
 const POLE = [0.46, 0.84, 0.29];
 
 // The word is centred on the origin: x to the right, y down, z away from the viewer.
-let W, H, dpr, word, radius, camera, reach;
+let W, H, dpr, word, radius, reach;
 let settled, taken;                    // dots inside the letters, and a grid to keep them apart
 let falling = [], fresh = [];
 let hole = null;                       // the black hole, while there is one
-let yaw = 0.22, pitch = 0.1, yawSpeed = 0, pitchSpeed = 0;
+let { yaw, pitch } = START, yawSpeed = 0, pitchSpeed = 0;
+// The viewer circles the word until a flying key is pressed, and then moves freely.
+let flying = false, homing = null;
+let eye = [0, 0, 0], speed = [0, 0, 0];   // where a flying viewer is, and how fast they move
+let focal, far, wide;                  // focal length for the word: now, when circling, and when flying
+let nearby = [], horizon = 0, clock = 0;      // the stars that show their planets, and how far that goes
+const held = new Set(), tapped = new Set();   // keys that are down, and keys not yet acted upon
 let drag = null, owed = 0, last = 0, dirty = true;
 let awake = false, touched = 0;
 
 function setup() {
+  const before = word && word.w;
   dpr = Math.min(devicePixelRatio || 1, 2);
   W = Math.max(1, innerWidth);
   H = Math.max(1, innerHeight);
@@ -88,7 +106,11 @@ function setup() {
   word = { w, h, d: h * THICKNESS, pixels: o.getImageData(0, 0, w, h).data };
 
   radius = Math.max(0.9, h / 150);
-  camera = Math.max(W, H) * 1.5;
+  far = Math.max(W, H) * 1.5;
+  wide = Math.max(W, H) * 0.8;         // the same as for the sky, so that both turn together
+  focal = flying ? wide : far;
+  if (homing) land();
+  if (flying) eye = eye.map(v => v * word.w / before);
   reach = Math.max(W * 0.6, word.w * 0.6);
 
   falling = []; hole = null;
@@ -156,14 +178,28 @@ function rain(dt) {
   fresh = fresh.filter(d => (d.age += dt) < 1.5);
 }
 
+const down = (...codes) => codes.some(c => held.has(c) || tapped.has(c)) ? 1 : 0;
+const steer = () => [down('ArrowLeft') - down('ArrowRight'), down('ArrowDown') - down('ArrowUp')];
+const thrust = () => [down('KeyD') - down('KeyA'), down('KeyQ') - down('KeyE'), down('KeyW') - down('KeyS')];
+const spinning = () => Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01 || steer().some(Boolean);
+const strayed = () => Math.hypot(...eye) / (wide * 3);     // above 1, the viewer is eased back
+const moving = () => !!homing || flying &&
+  (focal !== wide || thrust().some(Boolean) || Math.hypot(...speed) > radius * 0.002 || strayed() > 1.001);
+
 function turn(dt) {
-  if (drag) return;
-  if (Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01) {
-    look(yawSpeed * dt, pitchSpeed * dt);
-    const slow = Math.exp(-2.5 * dt);
-    yawSpeed *= slow;
-    pitchSpeed *= slow;
+  if (drag || homing) return;
+  const [dYaw, dPitch] = steer();
+  if (dYaw || dPitch) {
+    const ease = still.matches ? 1 : 1 - Math.exp(-5 * dt), rate = flying ? 1.2 : 1.8;
+    yawSpeed += (dYaw * rate - yawSpeed) * ease;
+    pitchSpeed += (dPitch * rate - pitchSpeed) * ease;
   }
+  if (!spinning()) return;
+  look(yawSpeed * dt, pitchSpeed * dt);
+  if (dYaw || dPitch) return;
+  const slow = still.matches ? 0 : Math.exp((flying ? -6 : -2.5) * dt);
+  yawSpeed *= slow;
+  pitchSpeed *= slow;
 }
 
 function look(dYaw, dPitch) {
@@ -173,17 +209,226 @@ function look(dYaw, dPitch) {
   wake();
 }
 
+// Where a viewer is who faces the word from this side and distance.
+const facing = (yaw, pitch, distance) =>
+  [Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)].map(v => v * distance);
+
+// Stop a flight home part-way, and carry on as before it.
+function stay() {
+  if (homing && homing.circling) { flying = false; focal = far; }
+  homing = null;
+}
+
+function takeOff() {
+  stay();
+  if (flying) return;
+  flying = true;
+  eye = facing(yaw, pitch, focal);
+  speed = [0, 0, 0];
+}
+
+function fly(dt) {
+  if (!moving()) return;
+  dirty = true;
+  wake();
+  if (homing) return glide(dt);
+  const m = view(), ahead = unsee(m, [0, 0, 1]), side = unsee(m, [1, 0, 0]);
+
+  // Widen the lens after take-off, moving closer so that the word keeps its size.
+  let next = still.matches ? wide : focal + (wide - focal) * (1 - Math.exp(-3 * dt));
+  if (Math.abs(next - wide) < 0.5) next = wide;
+  const closer = focal - next;
+  focal = next;
+
+  const [right, sink, on] = thrust(), length = Math.hypot(right, sink, on);
+  const way = side.map((v, i) => (v * right + (i === 1 ? sink : 0) + ahead[i] * on) / (length || 1));
+  const boost = down('ShiftLeft', 'ShiftRight');
+  const top = length && Math.min(word.w * 0.65 * (boost ? 3 : 1), safeSpeed(way) * (boost ? 5 : 1));
+  const ease = still.matches ? 1 : 1 - Math.exp((length ? -4 : -2) * dt);
+  speed = speed.map((v, i) =>
+    v + (way[i] * top - v) * ease);
+  eye = eye.map((v, i) => v + speed[i] * dt + ahead[i] * closer);
+
+  const back = strayed();
+  if (back > 1) eye = eye.map(v => v * (1 - (1 - 1 / back) * (1 - Math.exp(-3 * dt))));
+}
+
+// Slow down on the way to a star or planet, so as to arrive in front of it and not fly past.
+function safeSpeed(way) {
+  let best = Infinity;
+  const mind = (x, y, z, size, weight) => {
+    x -= eye[0]; y -= eye[1]; z -= eye[2];
+    const along = x * way[0] + y * way[1] + z * way[2];
+    const aside = Math.sqrt(Math.max(0, x * x + y * y + z * z - along * along));
+    // Only what is straight ahead, or close by, needs much care.
+    const left = along > 0 ? Math.max(0, along - 3.5 * size) : along * (1 - along / (6 * radius));
+    best = Math.min(best, 1.3 * Math.hypot(left, aside * (1.2 + aside / (3 * radius))) / weight);
+  };
+  for (const d of settled) mind(d.x, d.y, d.z, d.system ? d.system.r * radius : 0, 1);
+  for (const { bodies } of nearby) for (const { at, r } of bodies.slice(1)) {
+    const weight = 1 - smooth(10, 25, away(at) / r);
+    if (weight > 0) mind(...at, r, weight);
+  }
+  return best;
+}
+
+// Close to a planet, travel along with it. And never end up inside anything.
+function follow(dt) {
+  if (!flying || homing) return;
+  if (!still.matches) {
+    clock += dt;
+    let closest = 20, star, index;
+    for (const n of nearby) n.bodies.forEach(({ at, r }, i) => {
+      if (i && away(at) / r < closest) { closest = away(at) / r; star = n; index = i; }
+    });
+    if (star) {
+      const from = star.bodies[index].at, to = bodiesOf(star.d)[index].at, pull = 1 - smooth(8, 20, closest);
+      eye = eye.map((v, i) => v + (to[i] - from[i]) * pull);
+    }
+  }
+  for (const { bodies } of nearby) for (const { at, r } of bodies) {
+    const gap = away(at);
+    if (gap < 1.4 * r) eye = eye.map((v, i) => at[i] + (gap ? (v - at[i]) / gap : i === 2 ? -1 : 0) * 1.4 * r);
+  }
+}
+
+// Fly back to the start, around the word and not through it, while turning to face it.
+function goHome() {
+  if (drag || homing) return;
+  if (!flying) eye = facing(yaw, pitch, focal);
+  const near = a => Math.atan2(Math.sin(a), Math.cos(a));
+  const distance = Math.max(1, Math.hypot(...eye));
+  const fromYaw = near(Math.atan2(eye[0], -eye[2]) - START.yaw);
+  const fromPitch = Math.asin(Math.max(-1, Math.min(1, -eye[1] / distance)));
+  homing = { age: 0, circling: !flying, distance, focal, yaw: fromYaw, pitch: fromPitch - START.pitch,
+             offYaw: near(yaw - START.yaw - fromYaw), offPitch: pitch - fromPitch };
+  flying = true;
+  yawSpeed = pitchSpeed = 0;
+  wake();
+}
+
+function glide(dt) {
+  homing.age += dt;
+  const t = still.matches ? 1 : Math.min(1, homing.age / 1.8), left = 1 - t * t * t * (t * (t * 6 - 15) + 10);
+  if (t === 1) return land();
+  const a = START.yaw + homing.yaw * left, b = START.pitch + homing.pitch * left;
+  yaw = a + homing.offYaw * left;
+  pitch = b + homing.offPitch * left;
+  focal = far + (homing.focal - far) * left;
+  eye = facing(a, b, far + (homing.distance - far) * left);
+}
+
+function land() {
+  ({ yaw, pitch } = START);
+  flying = false;
+  homing = null;
+  focal = far;
+}
+
+// ---- Planets: no two dots are closer than twice their radius, so that is how far each system reaches. ----
+
+const STAR = 0, ROCK = 1, OCEAN = 2, GIANT = 3, LAVA = 4;
+const PALETTES = {                     // dark, light and accent colours
+  [ROCK]: [[[0.16, 0.13, 0.12], [0.50, 0.44, 0.39], [0.7, 0.66, 0.6]], [[0.30, 0.10, 0.05], [0.72, 0.34, 0.16], [0.9, 0.62, 0.4]],
+    [[0.38, 0.27, 0.12], [0.80, 0.64, 0.36], [0.95, 0.85, 0.6]], [[0.11, 0.15, 0.20], [0.38, 0.45, 0.52], [0.7, 0.75, 0.8]]],
+  ice: [[[0.32, 0.45, 0.58], [0.80, 0.88, 0.95], [1, 1, 1]], [[0.40, 0.33, 0.40], [0.85, 0.78, 0.80], [1, 0.95, 0.95]]],
+  [OCEAN]: [[[0.01, 0.06, 0.20], [0.10, 0.26, 0.07], [0.45, 0.36, 0.20]], [[0.01, 0.13, 0.17], [0.32, 0.22, 0.09], [0.6, 0.45, 0.25]],
+    [[0.03, 0.04, 0.16], [0.28, 0.08, 0.16], [0.5, 0.3, 0.35]]],
+  [GIANT]: [[[0.45, 0.24, 0.12], [0.90, 0.76, 0.56], [0.75, 0.22, 0.10]], [[0.62, 0.48, 0.26], [0.95, 0.86, 0.64], [1, 0.95, 0.8]],
+    [[0.04, 0.12, 0.42], [0.18, 0.42, 0.85], [0.8, 0.9, 1]], [[0.22, 0.50, 0.56], [0.55, 0.82, 0.85], [0.9, 1, 1]],
+    [[0.24, 0.10, 0.34], [0.66, 0.42, 0.72], [1, 0.75, 0.85]], [[0.10, 0.26, 0.16], [0.52, 0.70, 0.42], [0.95, 0.95, 0.7]]],
+  [LAVA]: [[[0.03, 0.02, 0.02], [0.14, 0.10, 0.09], [1, 0.27, 0.04]], [[0.04, 0.02, 0.03], [0.17, 0.09, 0.08], [1, 0.50, 0.10]]]
+};
+const between = (a, b) => a + Math.random() * (b - a);
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const smooth = (a, b, x) => { x = Math.max(0, Math.min(1, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
+const away = p => Math.hypot(p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]);
+const unit = v => v.map(x => x / Math.hypot(...v));
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const nudge = (v, by) => unit(v.map(x => x + between(-by, by)));
+// Two directions at right angles to this one and to each other.
+function plane(n) {
+  const u = unit(cross(n, Math.abs(n[1]) < 0.8 ? [0, 1, 0] : [1, 0, 0]));
+  return [u, cross(n, u)];
+}
+
+function body(kind, r, orbit, around, tilt, colors = pick(PALETTES[kind])) {
+  const pole = nudge(around, tilt);
+  return { kind, r, orbit, turns: plane(nudge(around, 0.06)), phase: between(0, 7), pole, sides: plane(pole),
+           spin: between(0.05, 0.2), seed: between(0, 40), ring: [0, 0], moons: [],
+           colors: colors.map(c => c.map(v => v * between(0.85, 1.15))) };
+}
+
+// Made up the first time somebody comes near, and kept for as long as the star is there.
+function systemOf(d) {
+  if (d.system) return d.system;
+  const heat = d.color[2] / d.color[0], mild = 0.24 + 0.2 * heat;    // mild: where water would be liquid
+  const up = nudge([0, 0, 0], 1);
+  const sun = body(STAR, between(0.05, 0.09) + 0.02 * heat, 0, up, 0.1, [d.color, d.color, d.color]);
+  sun.planets = [];
+  const most = 2 + Math.floor(Math.random() * 7);
+  for (let a = sun.r + between(0.09, 0.16); a < 0.93 && sun.planets.length < most; a *= between(1.25, 1.6)) {
+    const zone = a / mild, luck = Math.random();
+    const kind = zone < 0.6 ? (luck < 0.45 ? LAVA : ROCK) : zone < 0.85 ? (luck < 0.2 ? OCEAN : ROCK)
+      : zone < 1.35 ? (luck < 0.7 ? OCEAN : ROCK) : luck < 0.7 ? GIANT : ROCK;
+    const p = body(kind, kind === GIANT ? between(0.02, 0.034) : between(0.007, 0.015), a, up, 0.45,
+      kind === ROCK && zone > 1.35 ? pick(PALETTES.ice) : undefined);
+    p.rate = 0.12 * Math.pow(0.3 / a, 1.5);
+    if (kind === GIANT && Math.random() < 0.45) p.ring = [between(1.3, 1.6), between(1.9, 2.5)];
+    const moons = Math.floor(Math.random() * (kind === GIANT ? 4 : 1.6));
+    for (let i = 0; i < moons; i++) {
+      const moon = body(ROCK, p.r * (kind === GIANT ? between(0.06, 0.16) : between(0.18, 0.3)), p.r * (2.8 + i * 0.8), p.pole, 0.2);
+      moon.rate = 0.25 / (1 + i);
+      p.moons.push(moon);
+    }
+    sun.planets.push(p);
+  }
+  return d.system = sun;
+}
+
+// The star, its planets and their moons, where they are at this moment.
+function bodiesOf(d) {
+  const sun = systemOf(d), list = [{ look: sun, at: [d.x, d.y, d.z], r: sun.r * radius }];
+  const add = (look, centre) => {
+    const angle = look.phase + look.rate * clock, [u, v] = look.turns;
+    const at = centre.map((c, i) => c + look.orbit * radius * (Math.cos(angle) * u[i] + Math.sin(angle) * v[i]));
+    list.push({ look, at, r: look.r * radius });
+    for (const moon of look.moons) add(moon, at);
+  };
+  for (const p of sun.planets) add(p, list[0].at);
+  return list;
+}
+
+function explore() {
+  nearby = [];
+  horizon = radius * 24;
+  if (!flying) return;
+  const close = [];
+  for (const d of settled) {
+    const x = d.x - eye[0], y = d.y - eye[1], z = d.z - eye[2], square = x * x + y * y + z * z;
+    if (square < horizon * horizon) close.push({ d, distance: Math.sqrt(square) });
+  }
+  close.sort((a, b) => a.distance - b.distance);
+  if (close.length > SYSTEMS) horizon = close[SYSTEMS].distance;
+  for (const { d, distance } of close.slice(0, SYSTEMS)) {
+    const fade = 1 - smooth(0.6, 1, distance / horizon);
+    if (fade > 0) nearby.push({ d, fade, bodies: bodiesOf(d) });
+  }
+}
+
 // ---- Drawing: every dot is a point of light, blurred the way a lens would. ----
 
-const TURN = 'uniform mat3 turn; uniform vec3 lens;';   // lens: where light is bent, and how much
+// lens: where light is bent, and how much; middle: the centre of the word, as the viewer sees it
+const TURN = 'uniform mat3 turn; uniform vec3 lens, middle;';
 const POINT_VS = `
   attribute vec3 at; attribute vec4 glow;            // glow: colour, brightness
-  ${TURN} uniform vec2 half_; uniform float camera, blur, sky, range;
+  ${TURN} uniform vec2 half_; uniform float focal, blur, sky, range, near;
   varying vec3 light; varying float size, spread;
   void main() {
     vec3 p = turn * at;
-    float w = sky > 0.0 ? p.z : (camera + p.z) / camera;
-    vec2 on = p.xy * (sky > 0.0 ? sky : 1.0);
+    float away = p.z + middle.z;
+    float w = sky > 0.0 ? p.z : away / focal;
+    vec2 on = sky > 0.0 ? p.xy * sky : p.xy + middle.xy;
     if (sky > 0.0 && w > 0.0 && lens.z > 0.0) {        // a black hole pushes the stars behind it outwards
       vec2 d = on / w - lens.xy;
       float b = max(length(d), 0.01);
@@ -191,8 +436,9 @@ const POINT_VS = `
     }
     gl_Position = vec4(on * vec2(1.0, -1.0) / half_, 0.0, w);
     float power = glow.a;
-    if (sky == 0.0) power *= mix(0.3, 1.6, clamp(0.5 - p.z / range, 0.0, 1.0));   // nearer is brighter
-    spread = sky > 0.0 ? blur : blur / max(w, 0.2);
+    if (sky == 0.0) power *= mix(0.3, 1.6, clamp(0.5 - p.z / range, 0.0, 1.0))    // nearer is brighter,
+      * smoothstep(0.55, 0.95, length(p + middle) / near);   // up close, a sun is drawn instead
+    spread = sky > 0.0 ? blur : blur / max(w, 0.35);
     size = 2.0 * spread * pow(200.0 * power + 1.0, 0.2) + 1.0;
     gl_PointSize = size;
     light = glow.rgb * power;
@@ -207,17 +453,28 @@ const POINT_FS = `
   }`;
 const HAZE_VS = `
   attribute vec3 at; attribute vec4 glow;
-  ${TURN} uniform vec2 half_; uniform float camera, blur, fade;
+  ${TURN} uniform vec2 half_; uniform float focal, blur, fade;
   varying vec3 light;
   void main() {
-    vec3 p = turn * at;
-    float w = (camera + p.z) / camera;
+    vec3 p = turn * at + middle;
+    float w = p.z / focal;
     gl_Position = vec4(p.xy * vec2(1.0, -1.0) / half_, 0.0, w);
-    gl_PointSize = blur / max(w, 0.2);
-    light = glow.rgb * glow.a * fade;
+    gl_PointSize = blur / max(w, 0.35);
+    light = glow.rgb * glow.a * fade * smoothstep(0.2, 0.75, w);
   }`;
 const NOISE = `
   float hash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }`;
+const CLOUD = `${NOISE}
+  float noise(vec3 p) {
+    vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); i += 64.0;
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  float cloud(vec3 p) {
+    float sum = 0.0, size = 0.5;
+    for (int i = 0; i < 6; i++) { sum += noise(p) * size; p = p * 2.03 + 7.1; size *= 0.5; }
+    return sum;
+  }`;
 const HAZE_FS = `
   precision highp float;
   varying vec3 light; ${NOISE}
@@ -230,17 +487,7 @@ const FULL_VS = 'attribute vec2 at; varying vec2 uv; void main() { uv = at; gl_P
 // Painted once onto the six sides of a cube around the viewer.
 const GALAXY_FS = `
   precision highp float;
-  varying vec2 uv; uniform mat3 side; uniform vec3 pole; ${NOISE}
-  float noise(vec3 p) {
-    vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); i += 64.0;
-    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
-  }
-  float cloud(vec3 p) {
-    float sum = 0.0, size = 0.5;
-    for (int i = 0; i < 6; i++) { sum += noise(p) * size; p = p * 2.03 + 7.1; size *= 0.5; }
-    return sum;
-  }
+  varying vec2 uv; uniform mat3 side; uniform vec3 pole; ${CLOUD}
   void main() {
     vec3 d = normalize(side * vec3(uv, 1.0));
     float h = dot(d, pole) + (cloud(d * 2.0) - 0.5) * 0.22;
@@ -282,6 +529,146 @@ const HOLE_FS = `
     gl_FragColor = vec4(1.0 - exp(-c * glow * 1.5), shadow);
   }`;
 
+// One sun, planet or moon, in units of its own radius. The viewer is at the origin.
+const BODY_VS = `
+  attribute vec2 at; varying vec2 ray; uniform vec3 spot; uniform vec2 half_; uniform float focal;
+  void main() {
+    vec2 on = spot.xy + at * spot.z;
+    ray = on / focal;
+    gl_Position = vec4(on * vec2(1.0, -1.0) / half_, 0.0, 1.0);
+  }`;
+const BODY_FS = `
+  precision highp float;
+  varying vec2 ray; uniform vec3 ball, sun, light, low, high, accent; uniform mat3 frame;
+  uniform vec2 ring; uniform float grain, kind, seed, fade; ${CLOUD}
+  void main() {
+    vec3 d = normalize(vec3(ray, 1.0));
+    float t = dot(d, ball);
+    if (t < 0.0) discard;
+    vec3 p = d * t - ball;                             // where the line of sight comes closest
+    float r = length(p), h = sqrt(max(0.0, 1.0 - r * r));
+    float cover = clamp((1.0 - r) / grain + 0.5, 0.0, 1.0);
+    vec3 n = normalize(p - d * h), q = n * frame;      // on the surface, and on its map
+
+    if (kind < 0.5) {
+      float boil = 0.0, spots = 0.0;
+      if (cover > 0.0) {
+        boil = cloud(q * 7.0 + seed);
+        spots = smoothstep(0.32, 0.22, cloud(q * 2.5 + seed + 9.0));
+      }
+      vec3 face = mix(light * light, vec3(1.0), 0.25 + 0.4 * h) * (0.55 + 0.45 * h) * (0.6 + 0.85 * boil) * (1.0 - 0.6 * spots);
+      float k = max(r, 1.0);
+      vec3 halo = light * (0.55 * pow(k, -3.0) + 0.16 / k) * smoothstep(7.0, 1.0, k) * smoothstep(0.0, 0.5, t / length(ball));
+      halo += (hash(gl_FragCoord.xyx) - 0.5) / 255.0 * step(k, 6.9);
+      gl_FragColor = vec4(mix(halo, face * 1.15, cover), cover) * fade;
+      return;
+    }
+
+    if (ring.y == 0.0 && r > 1.2 + grain) discard;
+    float day = dot(n, sun), lit = smoothstep(-0.08, 1.0, day), shine = 0.0;
+    vec3 c, own = vec3(0.0), air = vec3(0.0);
+    if (cover == 0.0) {                                // only air, or the ring
+      c = vec3(0.0);
+      if (kind > 1.5 && kind < 2.5) air = vec3(0.25, 0.5, 1.0);
+      else if (kind > 2.5 && kind < 3.5) air = high * 0.4;
+    } else if (kind < 1.5) {                           // rock and ice
+      float g = cloud(q * 3.0 + seed), fine = cloud(q * 11.0 + seed);
+      c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + fine * 0.3));
+      c = mix(c, accent, smoothstep(0.80, 0.90, abs(q.y) + 0.25 * (g - 0.5)) * 0.8);
+      c *= 1.0 - 0.45 * smoothstep(0.62, 0.72, noise(q * 8.0 + seed));
+    } else if (kind < 2.5) {                           // oceans, land, ice caps and clouds
+      float g = cloud(q * 2.2 + seed), land = smoothstep(0.50, 0.52, g);
+      c = mix(low * (0.7 + g), mix(high, accent, smoothstep(0.52, 0.68, g)), land);
+      float ice = smoothstep(0.80, 0.85, abs(q.y) + 0.3 * (g - 0.5));
+      c = mix(c, vec3(0.85, 0.9, 0.95), ice);
+      float white = smoothstep(0.50, 0.70, cloud(q * vec3(3.0, 5.0, 3.0) + seed + 17.0));
+      c = mix(c, vec3(0.9), white * 0.9);
+      shine = (1.0 - land) * (1.0 - ice) * (1.0 - white);
+      air = vec3(0.25, 0.5, 1.0);
+    } else if (kind < 3.5) {                           // bands of gas, and a storm
+      float swirl = cloud(q * vec3(2.5, 7.0, 2.5) + seed) - 0.5;
+      float band = noise(vec3(seed, q.y * 7.0 + swirl * 1.3, 3.0)) * 0.65 + noise(vec3(seed, q.y * 19.0 + swirl * 2.5, 9.0)) * 0.35;
+      c = mix(low, high, smoothstep(0.25, 0.75, band + swirl * 0.25));
+      vec2 eye = vec2(q.x, (q.y - 0.32) * 2.2);
+      if (q.z > 0.0) c = mix(c, accent, smoothstep(0.24, 0.12, length(eye) + swirl * 0.1) * 0.8);
+      air = high * 0.4;
+    } else {                                           // a crust with glowing cracks
+      float g = cloud(q * 3.0 + seed), crack = 1.0 - abs(cloud(q * 4.0 + seed + 5.0) - 0.48) * 14.0;
+      c = mix(low, high, g);
+      own = accent * (pow(max(crack, 0.0), 2.0) + 0.5 * smoothstep(0.58, 0.72, g)) * 1.3;
+    }
+    vec3 warm = mix(vec3(1.0), light, 0.5);
+    float facing = max(0.0, -dot(n, d));
+    if (ring.y > 0.0) {                                // the shadow of the ring
+      float up = dot(sun, frame[1]), k = -dot(n, frame[1]) / (abs(up) < 0.02 ? 0.02 : up);
+      float at = length(n + sun * k);
+      if (k > 0.0) lit *= 1.0 - 0.6 * smoothstep(ring.x, ring.x + 0.08, at) * smoothstep(ring.y, ring.y - 0.08, at);
+    }
+    c = c * warm * (lit * 1.7 + 0.012) + own;
+    c += shine * warm * pow(max(0.0, dot(reflect(d, n), sun)), 40.0) * 0.8 * step(0.0, day);
+    c += air * pow(1.0 - facing, 3.0) * smoothstep(-0.25, 0.5, day) * 0.9;
+    vec4 all = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * cover;
+    all.rgb += air * exp((1.0 - max(r, 1.0)) * 28.0) * (1.0 - cover) * smoothstep(-0.2, 0.6, dot(normalize(p), sun)) * 0.6;
+
+    float slope = dot(d, frame[1]);
+    if (ring.y > 0.0 && abs(slope) > 0.0001) {
+      float k = dot(ball, frame[1]) / slope;
+      vec3 x = d * k - ball;
+      float at = length(x), wide = grain / abs(slope) + 0.02;
+      float a = smoothstep(ring.x - wide, ring.x + wide, at) * smoothstep(ring.y + wide, ring.y - wide, at);
+      a *= 0.25 + 0.75 * smoothstep(0.25, 0.6, noise(vec3(at * 13.0, seed, 1.0)) * 0.6 + noise(vec3(at * 37.0, seed, 5.0)) * 0.4);
+      float behind = dot(x, sun), dark = behind < 0.0 ? smoothstep(1.03, 0.97, length(x - sun * behind)) : 0.0;
+      if (k > 0.0) {
+        vec4 dust = vec4(sqrt(mix(high, vec3(0.8, 0.75, 0.7), 0.5) * warm * (1.0 - 0.95 * dark)) * 0.85, 1.0) * a * 0.85;
+        all = k < t ? dust + all * (1.0 - dust.a) : all + dust * (1.0 - all.a);
+      }
+    }
+    gl_FragColor = all * fade;
+  }`;
+function drawSystems(turning) {
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const seen = p => see(turning, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
+  for (const { d, fade, bodies } of [...nearby].reverse()) {         // the farthest first
+    const centre = seen(bodies[0].at);
+    if (centre[2] < -radius) continue;
+    // Skip what is out of sight. A sun's glow reaches a little way beyond it.
+    const spotOf = (c, size) => {
+      if (c[2] < -size) return null;
+      if (c[2] < 1.6 * size) return [0, 0, Math.max(W, H) / 2];
+      const x = c[0] / c[2] * focal, y = c[1] / c[2] * focal, half = 1.3 * size / (c[2] - size) * focal + 2;
+      return Math.abs(x) - half < W / 2 && Math.abs(y) - half < H / 2 ? [x, y, half] : null;
+    };
+    if (!spotOf(centre, radius)) continue;
+
+    gl.useProgram(bodyView.p);
+    attach(square, 2);
+    const one = (name, x) => gl.uniform1f(bodyView.u(name), x), three = (name, x) => gl.uniform3fv(bodyView.u(name), x);
+    gl.uniform2f(bodyView.u('half_'), W / 2, H / 2);
+    one('focal', focal);
+    one('fade', fade);
+    three('light', d.color.slice(0, 3));
+    const order = bodies.map(b => ({ ...b, c: seen(b.at) })).sort((a, b) => Math.hypot(...b.c) - Math.hypot(...a.c));
+    for (const { look, at, r, c } of order) {
+      const pixel = Math.hypot(...c) / (focal * dpr), size = Math.max(r, pixel * 0.8);    // never too small to see
+      const spot = spotOf(c, size * (look.kind === STAR ? 7 : Math.max(1.15, look.ring[1])));
+      if (!spot) continue;
+      const a = look.phase + look.spin * clock, [u, v] = look.sides, cos = Math.cos(a), sin = Math.sin(a);
+      three('spot', spot);
+      three('ball', c.map(x => x / size));
+      three('sun', look.kind === STAR ? [0, 0, 1] : unit(see(turning, at.map((x, i) => bodies[0].at[i] - x))));
+      ['low', 'high', 'accent'].forEach((name, i) => three(name, look.colors[i].slice(0, 3)));
+      gl.uniformMatrix3fv(bodyView.u('frame'), false, [...see(turning, u.map((x, i) => x * cos + v[i] * sin)),
+        ...see(turning, look.pole), ...see(turning, v.map((x, i) => x * cos - u[i] * sin))]);
+      gl.uniform2fv(bodyView.u('ring'), look.ring);
+      one('grain', pixel / size);
+      one('kind', look.kind);
+      one('seed', look.seed);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+  }
+  gl.blendFunc(gl.ONE, gl.ONE);
+}
+
 function program(vs, fs) {
   const p = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -299,7 +686,7 @@ function program(vs, fs) {
   return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
 }
 
-let points, haze, skyView, holeView, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+let points, haze, skyView, holeView, bodyView, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
@@ -309,13 +696,16 @@ function prepare() {
   haze = program(HAZE_VS, HAZE_FS);
   skyView = program(FULL_VS, SKY_FS);
   holeView = program(FULL_VS, HOLE_FS);
-  [corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer] = Array.from({ length: 5 }, () => gl.createBuffer());
+  bodyView = program(BODY_VS, BODY_FS);
+  [square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer] = Array.from({ length: 6 }, () => gl.createBuffer());
   for (const [buffer, count] of [[wordBuffer, MAX_SETTLED], [hazeBuffer, Math.ceil(MAX_SETTLED / PUFF_EVERY)]]) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, 28 * count, gl.DYNAMIC_DRAW);
   }
-  gl.bindBuffer(gl.ARRAY_BUFFER, corners);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  for (const [buffer, values] of [[corners, [-1, -1, 3, -1, -1, 3]], [square, [-1, -1, 1, -1, -1, 1, 1, 1]]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(values), gl.STATIC_DRAW);
+  }
 
   const stars = new Float32Array(7 * SKY_STARS);
   for (let i = 0; i < SKY_STARS;) {
@@ -355,9 +745,9 @@ function prepare() {
 function attach(buffer, size) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.enableVertexAttribArray(0);
-  if (size === 2) {
+  if (size) {
     gl.disableVertexAttribArray(1);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(0, size, gl.FLOAT, false, 0, 0);
   } else {
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
@@ -384,39 +774,41 @@ function store() {
 function draw() {
   store();
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const turning = view();
+  const turning = view(), middle = centred(turning);
   let lens = [0, 0, 0], centre;
   if (hole && hole.size > 0.5) {
-    const at = see(turning, hole.at), w = Math.max(0.2, (camera + at[2]) / camera);
-    centre = [at[0] / w, at[1] / w, hole.size / w];
-    lens = [centre[0], centre[1], (centre[2] * 1.9) ** 2];
+    const at = see(turning, hole.at).map((v, i) => v + middle[i]), w = at[2] / focal;
+    if (w > 0.02) {                    // not behind the viewer
+      centre = [at[0] / w, at[1] / w, hole.size / w];
+      lens = [centre[0], centre[1], (centre[2] * 1.9) ** 2];
+    }
   }
-  const focal = Math.max(W, H) * 0.8;
   const use = ({ p, u }, values) => {
     gl.useProgram(p);
     gl.uniformMatrix3fv(u('turn'), false, turning);
     gl.uniform2f(u('half_'), W / 2, H / 2);
     gl.uniform3fv(u('lens'), lens);
+    gl.uniform3fv(u('middle'), middle);
     for (const name in values) gl.uniform1f(u(name), values[name]);
   };
 
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.disable(gl.BLEND);
-  use(skyView, { sky: focal });
+  use(skyView, { sky: wide });
   attach(corners, 2);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.enable(gl.BLEND);
-  use(points, { sky: focal, blur: 0.62 * dpr, camera, range: 1 });
+  use(points, { sky: wide, blur: 0.62 * dpr, focal, range: 1, near: 1 });
   attach(skyBuffer);
   gl.drawArrays(gl.POINTS, 0, SKY_STARS);
 
   // A faint haze around the word, like the gas around a young cluster.
-  use(haze, { camera, blur: word.h * 0.42 * dpr, fade: hole ? Math.max(0, 1 - hole.age / 1.2) : 1 });
+  use(haze, { focal, blur: word.h * 0.42 * dpr, fade: hole ? Math.max(0, 1 - hole.age / 1.2) : 1 });
   attach(hazeBuffer);
   gl.drawArrays(gl.POINTS, 0, hole ? hole.puffs : Math.ceil(stored / PUFF_EVERY));
 
   const range = Math.abs(sy * cp) * word.w + Math.abs(cy * cp) * word.d + Math.abs(sp) * word.h;
-  const dots = { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, camera, range };
+  const dots = { sky: 0, blur: Math.max(0.6, radius * 0.5) * dpr, focal, range, near: hole ? radius : horizon };
   use(points, dots);
   attach(wordBuffer);
   gl.drawArrays(gl.POINTS, 0, stored);
@@ -437,12 +829,15 @@ function draw() {
   };
   for (const d of falling) add(d, STARLIGHT[0], RAIN_LIGHT);
   for (const d of fresh) add(d, d.color, d.light * 2 * Math.exp(-3 * d.age));   // a flare as it lands
-  if (!hole) return flush();
+  if (!hole) {
+    flush();
+    return drawSystems(turning);
+  }
 
   // Dots behind the hole first, then the hole itself, then the dots in front of it.
-  const depth = [turning[2], turning[5], turning[8]], middle = dot3(depth, hole.at), front = [];
+  const depth = [turning[2], turning[5], turning[8]], split = dot3(depth, hole.at), front = [];
   const place = (p, c, light) => {
-    if (depth[0] * p.x + depth[1] * p.y + depth[2] * p.z > middle) add(p, c, light);
+    if (depth[0] * p.x + depth[1] * p.y + depth[2] * p.z > split) add(p, c, light);
     else front.push([p, c, light]);
   };
   for (const d of hole.doomed) {
@@ -472,16 +867,19 @@ const resting = () => performance.now() - touched > REST_AFTER * 1000;
 // Draw only while there is something to see: smoothly while the view is being
 // turned, at half that rate otherwise, and not at all once the page is resting.
 function frame(now) {
-  const spinning = Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01;
-  const busy = drag || spinning || hole;
-  if (now - last < 1000 / (busy ? 60 : 30) - 3) return void requestAnimationFrame(frame);
+  const busy = drag || spinning() || moving() || hole;
+  if (now - last < 1000 / (busy || nearby.length ? 60 : 30) - 3) return void requestAnimationFrame(frame);
   const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
   last = now;
   turn(dt);
+  fly(dt);
+  follow(dt);
+  if (dt) tapped.clear();
   if (!still.matches) rain(dt);
+  explore();
   if (!still.matches || dirty) draw();
   dirty = false;
-  awake = still.matches ? !!(drag || spinning) : !(resting() && !busy && !falling.length && !fresh.length);
+  awake = still.matches ? !!(drag || spinning() || moving()) : !(resting() && !busy && !falling.length && !fresh.length);
   if (awake) requestAnimationFrame(frame);
 }
 
@@ -498,6 +896,7 @@ function view() {
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
   return [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
 }
+const centred = m => flying ? see(m, eye).map(v => -v) : [0, 0, focal];
 const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const see = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2]);
 const unsee = (m, p) => [0, 3, 6].map(i => m[i] * p[0] + m[i + 1] * p[1] + m[i + 2] * p[2]);
@@ -506,7 +905,9 @@ const unsee = (m, p) => [0, 3, 6].map(i => m[i] * p[0] + m[i + 1] * p[1] + m[i +
 function collapse(x, y) {
   if (still.matches) return restart();
   if (hole) return;
-  const m = view(), at = unsee(m, [x - W / 2, y - H / 2, 0]);
+  // As far away as the word, or a little way ahead if the word is not in front.
+  const m = view(), middle = centred(m), away = Math.max(wide * 0.5, middle[2]);
+  const at = unsee(m, [(x - W / 2) * away / focal, (y - H / 2) * away / focal, away].map((v, i) => v - middle[i]));
   // The dots swirl in a disc, tilted so that we see it from slightly above.
   const axis = [0.24, 0.88, 0.41], n = Math.hypot(...axis), l = Math.hypot(axis[0], axis[1]);
   const up = unsee(m, axis.map(v => v / n));
@@ -551,6 +952,7 @@ canvas.addEventListener('pointerdown', e => {
   if (drag || e.button) return;
   drag = { id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, travelled: 0 };
   yawSpeed = pitchSpeed = 0;
+  stay();
   canvas.setPointerCapture(e.pointerId);
   canvas.classList.add('dragging');
 });
@@ -561,9 +963,10 @@ canvas.addEventListener('pointermove', e => {
   drag.travelled += Math.hypot(dx, dy);
   drag.x = e.clientX; drag.y = e.clientY; drag.at = e.timeStamp;
   if (drag.travelled < 5) return;      // still a click
-  look(-dx * 0.007, dy * 0.007);
-  yawSpeed = Math.max(-6, Math.min(6, -dx * 0.007 / dt));
-  pitchSpeed = Math.max(-6, Math.min(6, dy * 0.007 / dt));
+  const gain = flying ? -2 / focal : 0.007;     // what is under the pointer follows it, either way
+  look(-dx * gain, dy * gain);
+  yawSpeed = Math.max(-6, Math.min(6, -dx * gain / dt));
+  pitchSpeed = Math.max(-6, Math.min(6, dy * gain / dt));
 });
 function release(e) {
   if (!drag || e.pointerId !== drag.id) return;
@@ -577,14 +980,26 @@ function release(e) {
 canvas.addEventListener('pointerup', release);
 canvas.addEventListener('pointercancel', release);
 
-const ARROWS = { ArrowLeft: [0.12, 0], ArrowRight: [-0.12, 0], ArrowUp: [0, -0.12], ArrowDown: [0, 0.12] };
+// Keys go by their place on the keyboard, so that WASD keeps its shape on every layout.
+const FLY = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'];
+const ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
 addEventListener('keydown', e => {
-  if (e.target !== document.body || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (ARROWS[e.key]) look(...ARROWS[e.key]);
+  if (e.ctrlKey || e.metaKey || e.altKey) return held.clear();
+  if (e.key === 'Shift') return void held.add(e.code);
+  if (e.target !== document.body) return;
+  if (FLY.includes(e.code) || ARROWS.includes(e.code)) {
+    if (FLY.includes(e.code)) takeOff();
+    stay();
+    held.add(e.code);
+    tapped.add(e.code);
+    wake();
+  } else if (e.code === 'KeyR') goHome();
   else if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) collapse(W / 2, H / 2);
   else return;
   e.preventDefault();
 });
+addEventListener('keyup', e => held.delete(e.code));
+addEventListener('blur', () => held.clear());
 let resizing;
 addEventListener('resize', () => { clearTimeout(resizing); if (gl) resizing = setTimeout(setup, 150); });
 still.addEventListener('change', () => { if (gl) setup(); });
@@ -596,6 +1011,11 @@ if (gl) {
   document.documentElement.classList.add('live');
   setup();
   addEventListener('pointermove', wake, { passive: true });
+  // Name the keys as they are printed on this keyboard, where the browser can tell.
+  navigator.keyboard?.getLayoutMap?.().then(keys => {
+    const names = FLY.slice(0, 4).map(code => keys.get(code));
+    if (names.every(Boolean)) document.querySelector('p span').textContent = names.join('').toUpperCase();
+  }).catch(() => {});
   document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
 }
 </script>
