@@ -39,7 +39,8 @@
 // around; click, tap or press space to open a black hole that swallows the word.
 // W, A, S and D fly, E and Q rise and sink, shift goes faster, and R flies back.
 // Up close, every star turns out to have planets of its own, and closer still, those
-// with solid ground have mountains and seas to land among.
+// with solid ground have mountains and seas. Flying on into the ground leads to its grains,
+// molecules and atoms, and through the nucleus of an atom back to the word.
 const DOTS_PER_SECOND = 1500;
 const AIMED = 0.8;         // share of dots aimed at the space around the word
 const MAX_SETTLED = 6000;
@@ -194,9 +195,9 @@ const thrust = () => [down('KeyD') - down('KeyA'), down('KeyQ') - down('KeyE'), 
 const spinning = () => Math.abs(yawSpeed) + Math.abs(pitchSpeed) > 0.01 || steer().some(Boolean);
 const strayed = () => Math.hypot(...eye) / (wide * 3);     // above 1, the viewer is eased back
 let settling = false;                  // the horizon is still being levelled, or the ground still taking shape
-const moving = () => !!homing || flying &&
+const moving = () => !!homing || (inner ? thrust().some(Boolean) || Math.hypot(...speed) > 0.003 * inner.pace : flying &&
   (focal !== wide || thrust().some(Boolean) || Math.hypot(...speed) > (anchor ? anchor.r * Math.min(1e-4, Math.max(1e-8, anchor.height * 0.02)) : radius * 0.002) ||
-   settling || strayed() > 1.001);
+   settling || strayed() > 1.001));
 
 function turn(dt) {
   if (drag || homing) return;
@@ -216,18 +217,29 @@ function turn(dt) {
 
 function look(dYaw, dPitch) {
   if (flying) {
-    const lean = m => dot3(unsee(m, [0, 0, 1]), up);
-    // In between, turn around the viewer's own axis and not around one that is about to change.
-    const own = unsee(pose, [0, -1, 0]), axis = unit(own.map((v, i) => v + (up[i] - v) * steady));
-    pose = times(pose, rotation(axis, -dYaw));
+    pose = times(pose, rotation(upward(), -dYaw));
     const next = times(rotation([1, 0, 0], dPitch), pose);
-    if (steady < 0.5 || Math.abs(lean(next)) < 0.97 || Math.abs(lean(next)) < Math.abs(lean(pose))) pose = next;
+    // Stop short of straight up and down. A viewer who is past that already, because up has
+    // changed, can always turn back to being upright.
+    const tilt = m => { const [, y, z] = see(m, up); return Math.abs(Math.atan2(z, -y)); };
+    if (steady < 0.5 || Math.abs(see(next, up)[2]) < 0.97 || tilt(next) < tilt(pose)) pose = next;
+    else pitchSpeed = 0;
+    if (dPitch && anchor && anchor.height < 0.02) diving = see(pose, up)[2] < -0.1;
   } else {
     yaw += dYaw;
-    pitch = Math.max(-1.3, Math.min(1.3, pitch + dPitch));
+    const next = pitch + dPitch;
+    pitch = Math.max(-1.3, Math.min(1.3, next));
+    if (pitch !== next) pitchSpeed = 0;
   }
   dirty = true;
   wake();
+}
+
+// The way up for the controls. In between, where no direction is up, it is the viewer's own, and not
+// one that is about to change. Away from the ground, it is never opposite to what the viewer sees as up.
+function upward() {
+  const own = unsee(pose, [0, -1, 0]), flip = !(anchor && anchor.ratio < 3) && dot3(own, up) < 0 ? -1 : 1;
+  return unit(own.map((v, i) => v + (up[i] * flip - v) * steady));
 }
 
 // Where a viewer is who faces the word from this side and distance.
@@ -250,6 +262,7 @@ function takeOff() {
 }
 
 function fly(dt) {
+  heading = null;
   if (!moving()) return;
   dirty = true;
   wake();
@@ -263,7 +276,8 @@ function fly(dt) {
   focal = next;
 
   const [right, sink, on] = thrust(), length = Math.hypot(right, sink, on);
-  const way = side.map((v, i) => (v * right - up[i] * sink + ahead[i] * on) / (length || 1));
+  const rise = upward(), way = side.map((v, i) => (v * right - rise[i] * sink + ahead[i] * on) / (length || 1));
+  heading = length ? way : null;
   const boost = down('ShiftLeft', 'ShiftRight');
   const top = length && Math.min(word.w * 0.65 * (boost ? 3 : 1), safeSpeed(way, boost) * (boost ? 5 : 1));
   // Brake harder than speeding up, so as not to hit the ground.
@@ -275,8 +289,8 @@ function fly(dt) {
     // Going around the planet, keep the horizon where it is.
     const after = unit(eye.map((v, i) => v - anchor.at[i])), axis = cross(before, after), sine = Math.hypot(...axis);
     if (sine > 1e-9) turnWorld(rotation(unit(axis), Math.asin(Math.min(1, sine)) * (1 - smooth(0.02, 0.15, anchor.height))));
-    // On the way down, pull up in time to arrive looking ahead and not at the ground.
-    if (on > 0 && !drag && !steer()[1]) {
+    // On the way down, pull up in time to arrive looking ahead and not at the ground, unless that is where the viewer wants to go.
+    if (on > 0 && !drag && !steer()[1] && !diving) {
       const fall = Math.asin(Math.max(-1, Math.min(1, -dot3(ahead, after)))), low = anchor.height / CLEAR;
       const most = !solid(anchor.look) ? 0.4 + 1.2 * smooth(DEEP, 1.01, anchor.ratio) : low < 1.5 ? 0.02 : 0.12 + 0.21 * Math.max(0, Math.log(low / 2));
       if (fall > most) pose = times(rotation([1, 0, 0], (most - fall) * (1 - Math.exp((solid(anchor.look) ? -4 : -1) * dt))), pose);
@@ -346,7 +360,13 @@ function follow(dt) {
     speed = speed.map((v, k) => v - normal[k] * inward);
     if (least * r - lifted > 0.02 * CLEAR * r) settling = true;
   });
+  levelOut(dt);
+  // Whoever flies on into the ground gets there.
+  if (heading && anchor && anchor.ratio < 1.5 && (solid(anchor.look) ? anchor.height < 2.5 * CLEAR && ground && ground.look === anchor.look : anchor.ratio < DEEP + 0.0015)
+    && dot3(heading, up) < -0.1) goInside();
+}
 
+function levelOut(dt) {
   // Level the horizon, unless the viewer looks straight up or down.
   const upright = see(pose, up), sure = Math.hypot(upright[0], upright[1]), lean = Math.atan2(-upright[0], -upright[1]);
   const rate = 2 * smooth(0.1, 0.8, sure) * steady;
@@ -362,6 +382,11 @@ function follow(dt) {
 // Fly back to the start, around the word and not through it, while turning to face it.
 function goHome() {
   if (drag || homing) return;
+  if (inner) {
+    ghost = { ...inner, left: 1 };
+    comeBack();
+    inner = null;
+  }
   const circling = !flying;
   if (circling) { eye = facing(yaw, pitch, focal); pose = view(); }
   const near = a => Math.atan2(Math.sin(a), Math.cos(a));
@@ -383,7 +408,7 @@ function goHome() {
 
 function glide(dt) {
   homing.age += dt;
-  const t = still.matches ? 1 : Math.min(1, homing.age / 1.8), left = 1 - t * t * t * (t * (t * 6 - 15) + 10);
+  const t = still.matches ? 1 : Math.min(1, homing.age / (homing.time || 1.8)), left = 1 - t * t * t * (t * (t * 6 - 15) + 10);
   if (t === 1) return arrive();
   yaw = START.yaw + homing.yaw * left;
   pitch = START.pitch + homing.pitch * left;
@@ -402,6 +427,8 @@ function arrive() {
 
 // ---- Planets: no two dots are closer than twice their radius, so that is how far each system reaches. ----
 
+const SHELL = 1.011;                   // how high the clouds are
+const SEA = 0.51;                      // how high the land noise must be to rise above the sea
 const STAR = 0, ROCK = 1, OCEAN = 2, GIANT = 3, LAVA = 4;
 const PALETTES = {                     // dark, light and accent colours
   [ROCK]: [[[0.16, 0.13, 0.12], [0.50, 0.44, 0.39], [0.7, 0.66, 0.6]], [[0.30, 0.10, 0.05], [0.72, 0.34, 0.16], [0.9, 0.62, 0.4]],
@@ -453,6 +480,7 @@ function systemOf(d) {
       p.air = [between(0.18, 0.32), between(0.45, 0.6), 1, 1];
     } else if (kind === LAVA) p.air = [0.8, 0.28, 0.12, between(0.1, 0.5)];
     else if (kind === ROCK && Math.random() < 0.6) p.air = [...p.colors[1].map(x => 0.2 + 0.8 * x), between(0.05, 0.5)];
+    p.icy = kind === ROCK && zone > 1.35;
     p.rate = 0.12 * Math.pow(0.3 / a, 1.5);
     if (kind === GIANT && Math.random() < 0.45) p.ring = [between(1.3, 1.6), between(1.9, 2.5)];
     const moons = Math.floor(Math.random() * (kind === GIANT ? 4 : 1.6));
@@ -510,6 +538,7 @@ function explore() {
       : along > 0 ? Math.min(ratio + 2, 3 + miss + ratio * 0.05) : ratio + 2;
     if (counts < nearest) { nearest = counts; anchor = { d, index, look, at, r, ratio }; }
   });
+  if (!anchor || anchor.ratio > 1.5) diving = false;
   if (!anchor) return;
   const out = unit(eye.map((v, i) => v - anchor.at[i]));
   anchor.local = axes(anchor.look).map(a => dot3(a, out));
@@ -522,7 +551,6 @@ function explore() {
 // ---- Ground: close to a planet, real terrain takes the place of the painted ball. ----
 // Everything here is measured in radii of the planet, and turns along with it.
 
-const SEA = 0.51;                      // how high the land noise must be to rise above the sea
 const CLEAR = 0.0000012;                 // how far above the ground the viewer stays
 const PATCH = 32, DEEPEST = 19;        // squares along each side of a patch, and how often it can be split
 const SPLIT = 2.5;                     // split a patch when it is closer than this many times its size
@@ -639,6 +667,22 @@ function onBall([n, u, v], a, b) {
   return [(n[0] + a * u[0] + b * v[0]) / l, (n[1] + a * u[1] + b * v[1]) / l, (n[2] + a * u[2] + b * v[2]) / l];
 }
 
+// Which way the ground faces at every point of a square of them but the outermost.
+function slopesOf(at, height, row, floor) {
+  const slopes = new Float32Array(3 * row * row);
+  for (let b = 1; b < row - 1; b++) for (let a = 1; a < row - 1; a++) {
+    const k = b * row + a, e = [0, 0, 0], f = [0, 0, 0];
+    for (let c = 0; c < 3; c++) {
+      const point = m => at[3 * m + c] * (1 + Math.max(height[m], floor));
+      e[c] = point(k + 1) - point(k - 1);
+      f[c] = point(k + row) - point(k - row);
+    }
+    const x = cross(e, f), l = Math.hypot(...x) * Math.sign(x[0] * at[3 * k] + x[1] * at[3 * k + 1] + x[2] * at[3 * k + 2]);
+    for (let c = 0; c < 3; c++) slopes[3 * k + c] = x[c] / l;
+  }
+  return slopes;
+}
+
 const ROW = PATCH + 3;                 // one more row on every side: first to find slopes, then as a skirt
 function buildPatch(look, side, depth, i, j) {
   const part = 1 / 2 ** depth, size = Math.PI / 2 * part, floor = level(look), n = ROW * ROW;
@@ -650,38 +694,37 @@ function buildPatch(look, side, depth, i, j) {
     large[k] = land.large; fine[k] = land.fine;
     at[3 * k] = q[0]; at[3 * k + 1] = q[1]; at[3 * k + 2] = q[2];
   }
-  const slopes = new Float32Array(3 * n);
-  for (let b = 1; b < ROW - 1; b++) for (let a = 1; a < ROW - 1; a++) {
-    const k = b * ROW + a, e = [0, 0, 0], f = [0, 0, 0];
-    for (let c = 0; c < 3; c++) {
-      const point = m => at[3 * m + c] * (1 + Math.max(height[m], floor));
-      e[c] = point(k + 1) - point(k - 1);
-      f[c] = point(k + ROW) - point(k - ROW);
-    }
-    const x = cross(e, f), l = Math.hypot(...x) * Math.sign(x[0] * at[3 * k] + x[1] * at[3 * k + 1] + x[2] * at[3 * k + 2]);
-    for (let c = 0; c < 3; c++) slopes[3 * k + c] = x[c] / l;
+  const slopes = slopesOf(at, height, ROW, floor);
+  // The same piece of ground as the patch that this one was split from has it: half as many points, and less detail.
+  const wide = PATCH / 2 + 3, before = new Float64Array(wide * wide), places = new Float64Array(3 * wide * wide);
+  for (let b = 0, k = 0; b < wide; b++) for (let a = 0; a < wide; a++, k++) {
+    const q = onBall(SIDES[side], (i + (a - 1) * 2 / PATCH) * part, (j + (b - 1) * 2 / PATCH) * part);
+    before[k] = survey(look, q[0], q[1], q[2], Math.max(0, depth - 1));
+    places.set(q, 3 * k);
   }
+  const slopesBefore = slopesOf(places, before, wide, floor);
   const data = new Float32Array(PATCH_FLOATS * n);
   for (let b = 0, k = 0; b < ROW; b++) for (let a = 0; a < ROW; a++, k++) {
     const x = Math.max(1, Math.min(ROW - 2, a)), y = Math.max(1, Math.min(ROW - 2, b)), m = y * ROW + x;
     const drop = x === a && y === b ? 0 : size * 0.05;     // a skirt hides the cracks between patches
     // Where the patch this one was split from has no point of its own, it draws a straight line instead.
     const oddX = (x - 1) % 2, oddY = (y - 1) % 2;
-    const p = m + (oddX ? 1 : 0) - (oddY ? ROW : 0), q = m - (oddX ? 1 : 0) + (oddY ? ROW : 0), o = PATCH_FLOATS * k;
+    const spot = (x, y) => ((y - 1) / 2 + 1) * wide + (x - 1) / 2 + 1, o = PATCH_FLOATS * k;
+    const p = spot(x + oddX, y - oddY), q = spot(x - oddX, y + oddY);
     for (let c = 0; c < 3; c++) {
       data[o + c] = at[3 * m + c] * (1 - drop) - middle[c];
       data[o + 4 + c] = slopes[3 * m + c];
-      data[o + 8 + c] = (slopes[3 * p + c] + slopes[3 * q + c]) / 2;
+      data[o + 8 + c] = (slopesBefore[3 * p + c] + slopesBefore[3 * q + c]) / 2;
     }
     data[o + 3] = large[m];
     data[o + 7] = height[m];
-    data[o + 11] = (height[p] + height[q]) / 2;
+    data[o + 11] = (before[p] + before[q]) / 2;
     data[o + 12] = fine[m];
   }
   const rise = Math.max(height[(n - 1) / 2], floor), most = height.reduce((a, b) => Math.max(a, b)), buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-  return { side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count,
+  return { side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count, born: -1e9, listed: 0,
            peak: Math.max(most, floor), flat: most < -0.0001 && floor === 0 };      // flat: open water, or a lake of lava
 }
 
@@ -696,8 +739,9 @@ function discard(p) {
 
 // Choose the patches to draw, and make a few of those that are missing.
 let count = 0;
+const SETTLE = 300;                    // milliseconds for a new patch to take its own shape
 function tend(dt) {
-  if (!anchor || !solid(anchor.look) || anchor.ratio > 10) return leaveGround();
+  if (!anchor || !solid(anchor.look) || anchor.ratio > 14) return leaveGround();
   const { look } = anchor;
   if (ground && ground.look !== look) leaveGround();
   if (!ground) ground = { look, patches: new Map(), shown: 0, below: 1 };
@@ -717,7 +761,8 @@ function tend(dt) {
     return p;
   };
   ground.list = [];
-  let closest = Infinity;
+  let closest = Infinity, changing = false;
+  const now = performance.now();
   const visit = p => {
     const turned = Math.acos(Math.max(-1, Math.min(1, dot3(p.middle, straight)))) - p.size * 0.75;
     // Nothing is lower than the sea, so there it is known exactly what the horizon hides.
@@ -726,9 +771,14 @@ function tend(dt) {
     if (p.depth < (p.flat ? 10 : DEEPEST) && gap < SPLIT * p.size) {
       const kids = [];
       for (let k = 0; k < 4; k++) kids.push(get(p.side, p.depth + 1, p.i * 2 + (k & 1), p.j * 2 + (k >> 1), gap / p.size + p.depth * 0.2));
-      if (kids.every(Boolean)) return kids.forEach(visit);
+      if (kids.every(Boolean) && now - p.born > SETTLE) {
+        if (p.listed === count - 1 && !still.matches) for (const kid of kids) kid.born = now;
+        return kids.forEach(visit);
+      }
     }
     ground.list.push(p);
+    p.listed = count;
+    if (now - p.born < SETTLE) changing = true;
     if (gap < closest) { closest = gap; ground.below = p.flat ? 0 : p.size; }
   };
   for (let side = 0; side < 6; side++) { const p = get(side, 0, 0, 0, -9); if (p) seen.push(p); }
@@ -740,8 +790,8 @@ function tend(dt) {
     patches.set(m.key, buildPatch(look, m.side, m.depth, m.i, m.j));
     if (performance.now() > until) break;
   }
-  ground.growing = missing.length > 0;
-  if (seen.length === 6 && ground.shown < 1) ground.shown = Math.min(1, ground.shown + dt * 2.5);
+  ground.growing = missing.length > 0 || changing;
+  if (seen.length === 6 && ground.shown < 1) ground.shown = Math.min(1, ground.shown + dt * 1.2);
   if (ground.growing || ground.shown < 1) dirty = true;
   if (patches.size > 1200) for (const [key, p] of patches) if (count - p.used > 20) { discard(p); patches.delete(key); }
 }
@@ -783,6 +833,7 @@ function drawGround(turning, sun, light, fade) {
     gl.uniform3fv(u('middle'), p.middle);
     gl.uniform3fv(u('offset'), p.middle.map((x, i) => x - view[i]));
     gl.uniform1f(u('reach'), SPLIT * 2 * p.size);
+    gl.uniform1f(u('fresh'), 1 - smooth(0, SETTLE, performance.now() - p.born));
     gl.uniform1fv(u('swell'), Array.from({ length: 10 }, (_, i) => {       // where each wave is at the middle of the patch
       const a = i * 2.4 + 0.7, z = (i * 0.618) % 1 * 1.4 - 0.7, flat = Math.sqrt(1 - z * z);
       return dot3(p.middle, [Math.cos(a) * flat, z, Math.sin(a) * flat]) * 250000 * 1.62 ** i % (2 * Math.PI);
@@ -793,18 +844,28 @@ function drawGround(turning, sun, light, fade) {
       return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
     }));
   };
-  let u = start(groundView);
-  gl.uniform2fv(u('range'), range);
-  gl.uniform1f(u('level'), level(look));
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
   for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
   const distance = p => Math.hypot(p.top[0] - view[0], p.top[1] - view[1], p.top[2] - view[2]) - p.size;
-  for (const p of ground.list.filter(inView).sort((a, b) => distance(a) - distance(b))) {
-    place(u, p);
-    gl.bindBuffer(gl.ARRAY_BUFFER, p.buffer);
-    [4, 4, 4, 1].forEach((size, i) => gl.vertexAttribPointer(i, size, gl.FLOAT, false, 4 * PATCH_FLOATS, 16 * i));
-    gl.drawElements(gl.TRIANGLES, 6 * (ROW - 1) ** 2, gl.UNSIGNED_SHORT, 0);
-  }
+  const patches = ground.list.filter(inView).sort((a, b) => distance(a) - distance(b));
+  const drawAll = which => {
+    const u = start(which);
+    gl.uniform2fv(u('range'), range);
+    gl.uniform1f(u('level'), level(look));
+    for (const p of patches) {
+      place(u, p);
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.buffer);
+      [4, 4, 4, 1].forEach((size, i) => gl.vertexAttribPointer(i, size, gl.FLOAT, false, 4 * PATCH_FLOATS, 16 * i));
+      gl.drawElements(gl.TRIANGLES, 6 * (ROW - 1) ** 2, gl.UNSIGNED_SHORT, 0);
+    }
+  };
+  // First find out what is in front, so that nothing else is worked out, or shines through while the ground fades in.
+  gl.colorMask(false, false, false, false);
+  drawAll(depthView);
+  gl.colorMask(true, true, true, true);
+  gl.depthFunc(gl.LEQUAL);
+  drawAll(groundView);
+  gl.depthFunc(gl.LESS);
 
   gl.disableVertexAttribArray(2);
   gl.disableVertexAttribArray(3);
@@ -948,6 +1009,77 @@ const HOLE_FS = `
     gl_FragColor = vec4(1.0 - exp(-c * glow * 1.5), shadow);
   }`;
 
+// What the land looks like, worked out for every pixel and just as in survey(). A planet is painted
+// with this from afar and up close, so coasts and mountains stay as they are and only get sharper.
+// px: the size of a pixel there, in radii. What is smaller than that is left out.
+const LAND = `
+  const mat3 TURNED = mat3(${TWIST.map(v => v.toFixed(9))});
+  float ridges(vec3 p, float px) {
+    float sum = 0.0, size = 0.55, last = 1.0, often = px * 60.0;
+    for (int i = 0; i < 6; i++) {
+      float seen = smoothstep(0.9, 0.2, often), n = 0.42;
+      if (seen > 0.0) { n = 1.0 - abs(2.0 * noise(p) - 1.0); n = mix(0.42, n * n, seen); }
+      sum += n * size * last;
+      last = min(1.0, n * 1.6);
+      p = TURNED * p * 2.1 + 3.7; often *= 2.1; size *= 0.5;
+    }
+    return sum;
+  }
+  float hills(vec3 p, float seed, float px) {
+    float sum = 0.0, often = 78.0, size = 0.001;
+    for (int i = 0; i < 9; i++) {
+      float seen = smoothstep(0.7, 0.15, px * often);
+      if (seen <= 0.0) break;
+      sum += (noise(p * often + vec3(seed, 0.0, 0.0)) - 0.5) * size * seen;
+      p = TURNED * p; often *= 2.07; size *= 0.49;
+    }
+    return sum;
+  }
+  // The large and the fine noise, and the height.
+  vec3 land(vec3 q, float seed, float kind, float px) {
+    if (kind < 1.5) return vec3(cloud(q * 3.0 + seed), cloud(q * 11.0 + seed), 0.0);
+    if (kind < 2.5) {
+      float g = cloud(q * 2.2 + seed), e = g - ${SEA};
+      if (e < 0.0) return vec3(g, 0.0, e * 0.015);
+      float high = smoothstep(0.02, 0.11, e), inland = smoothstep(0.0, 0.02, e);
+      float lake = smoothstep(0.60, 0.74, noise(q * 24.0 + vec3(seed, seed, seed + 31.0))) * (1.0 - high) * inland;
+      float h = e * 0.010 - lake * 0.0012 + hills(q, seed, px) * (0.25 + 0.75 * high) * inland;
+      if (high > 0.0) h += high * ridges(q * 60.0 + vec3(seed, seed, 0.0), px) * 0.0045;
+      return vec3(g, 0.0, h);
+    }
+    float g = cloud(q * 3.0 + seed), k = cloud(q * 4.0 + seed + 5.0), d = abs(k - 0.48), high = smoothstep(0.05, 0.14, d), h = (d - 0.022) * 0.016;
+    if (high > 0.0) h += high * ridges(q * 60.0 + vec3(seed, seed, 0.0), px) * 0.0045;
+    return vec3(g, k, h);
+  }
+  float speckle(vec3 p, float often, float px) {       // fades in slowly, so as not to be seen coming
+    float seen = smoothstep(0.45, 0.02, px * often);
+    if (seen <= 0.0) return 0.0;
+    p += 0.2 * sin(p.yzx * 1.695797);                 // bend the grid, or its squares show. 78 waves fit in the 289 after which the noise repeats.
+    return (noise(p) - 0.5) * seen;
+  }
+  float ice_(vec3 up, float g) { return smoothstep(0.80, 0.85, abs(up.y) + 0.3 * (g - 0.5)); }
+  vec3 rocky(vec3 low, vec3 high, vec3 accent, vec3 up, float g, float fine, float rough, float seed) {
+    vec3 c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + fine * 0.3 + rough * 0.12));
+    c = mix(c, accent, smoothstep(0.80, 0.90, abs(up.y) + 0.25 * (g - 0.5)) * 0.8);
+    return c * (1.0 - 0.45 * smoothstep(0.62, 0.72, noise(up * 8.0 + seed)));
+  }
+  vec3 dry(vec3 high, vec3 accent, float g, float h, float rough, float steep, float ice) {
+    vec3 c = mix(high, accent, smoothstep(0.52, 0.68, g + rough * 0.06));
+    c = mix(c, mix(vec3(0.72, 0.62, 0.42), accent, 0.25), smoothstep(0.00001, 0.000005, h + rough * 0.000003))
+      * (1.0 - 0.35 * smoothstep(0.0000004, 0.00000005, h));       // a beach
+    c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice));                                  // bare rock
+    c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(0.0032, 0.0043, h + rough * 0.0007) * (1.0 - 0.75 * steep));     // snow
+    return mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
+  }
+  // Light fades on its way through the water: red first, blue last.
+  vec3 water(vec3 low, vec3 accent, float h, float rough) {
+    vec3 through = exp(h * 30000.0 * vec3(3.0, 1.0, 0.8) - vec3(0.25, 0.05, 0.03)), bed = mix(vec3(0.50, 0.43, 0.30), accent, 0.2) * (1.0 + 0.25 * rough);
+    return mix(low * 0.42 + vec3(0.0, 0.006, 0.010), bed * 0.8, through);
+  }
+  vec3 molten(vec3 accent, float g, float k, float h) {
+    float crack = 1.0 - abs(k - 0.48) * 14.0;
+    return accent * (pow(max(crack, 0.0), 2.0) + 0.5 * smoothstep(0.58, 0.72, g) * smoothstep(0.0010, 0.0, h)) * 1.3;
+  }`;
 // One sun, planet or moon, in units of its own radius. The viewer is at the origin.
 const BODY_VS = `
   attribute vec2 at; varying vec2 ray; uniform vec3 spot; uniform vec2 half_; uniform float focal;
@@ -968,7 +1100,7 @@ const BANDS = `
 const BODY_FS = `
   precision highp float;
   varying vec2 ray; uniform vec3 ball, sun, light; uniform mat3 frame;
-  uniform vec4 around; uniform vec2 ring; uniform float grain, kind, fade; ${SOLID} ${BANDS}
+  uniform vec4 around; uniform vec2 ring; uniform float grain, kind, fade; ${SOLID} ${BANDS} ${LAND}
   void main() {
     vec3 d = normalize(vec3(ray, 1.0));
     float t = dot(d, ball);
@@ -994,6 +1126,8 @@ const BODY_FS = `
     }
 
     if (ring.y == 0.0 && r > 1.2 + grain) discard;
+    float px = grain * max(t - h, 0.0) / length(ball), rough = 0.0;
+    if (cover > 0.0 && (kind < 2.5 || kind > 3.5)) rough = 0.55 * speckle(q * 170.0 + seed, 170.0, px) + 0.8 * speckle(TURNED * q * 830.0 + seed, 830.0, px);
     float day = dot(n, sun), lit = smoothstep(-0.08, 1.0, day), shine = 0.0;
     vec3 c, own = vec3(0.0), air = around.rgb * around.a;
     if (cover == 0.0) {                                // only air, or the ring
@@ -1001,25 +1135,24 @@ const BODY_FS = `
       if (kind > 2.5 && kind < 3.5) air = high * 0.4;
       air *= smoothstep(-0.5, 0.3, t);
     } else if (kind < 1.5) {                           // rock and ice
-      float g = cloud(q * 3.0 + seed), fine = cloud(q * 11.0 + seed);
-      c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + fine * 0.3));
-      c = mix(c, accent, smoothstep(0.80, 0.90, abs(q.y) + 0.25 * (g - 0.5)) * 0.8);
-      c *= 1.0 - 0.45 * smoothstep(0.62, 0.72, noise(q * 8.0 + seed));
+      vec3 l = land(q, seed, kind, px);
+      c = rocky(low, high, accent, q, l.x, l.y, rough, seed) * (1.0 + 0.7 * rough);
     } else if (kind < 2.5) {                           // oceans, land, ice caps and clouds
-      float g = cloud(q * 2.2 + seed), land = smoothstep(0.50, 0.52, g);
-      c = mix(low * (0.7 + g), mix(high, accent, smoothstep(0.52, 0.68, g)), land);
-      float ice = smoothstep(0.80, 0.85, abs(q.y) + 0.3 * (g - 0.5));
-      c = mix(c, vec3(0.85, 0.9, 0.95), ice);
-      float white = smoothstep(0.50, 0.70, cloud(q * vec3(3.0, 5.0, 3.0) + seed + 17.0));
+      vec3 l = land(q, seed, kind, px);
+      float ice = ice_(q, l.x), wet = clamp(0.5 - l.z / max(px * 0.02, 1e-7), 0.0, 1.0);
+      c = mix(dry(high, accent, l.x, max(l.z, 0.0), rough, 0.0, ice), mix(water(low, accent, min(l.z, 0.0), rough) + air * 0.05, vec3(0.85, 0.9, 0.95), ice), wet);
+      // The clouds hang where they are above the ground, too.
+      vec3 high_ = p - d * sqrt(max(0.0, ${SHELL * SHELL} - r * r)), over = high_ * frame / ${SHELL};
+      float white = smoothstep(0.50, 0.70, cloud(over * vec3(3.0, 5.0, 3.0) + seed + 17.0));
       c = mix(c, vec3(0.9), white * 0.9);
-      shine = (1.0 - land) * (1.0 - ice) * (1.0 - white);
+      shine = wet * (1.0 - ice) * (1.0 - white);
     } else if (kind < 3.5) {                           // bands of gas, and a storm
       c = bands(q);
       air = high * 0.4;
     } else {                                           // a crust with glowing cracks
-      float g = cloud(q * 3.0 + seed), crack = 1.0 - abs(cloud(q * 4.0 + seed + 5.0) - 0.48) * 14.0;
-      c = mix(low, high, g);
-      own = accent * (pow(max(crack, 0.0), 2.0) + 0.5 * smoothstep(0.58, 0.72, g)) * 1.3;
+      vec3 l = land(q, seed, kind, px);
+      c = mix(low, high, l.x + rough * 0.5) * (1.0 + rough);
+      own = molten(accent, l.x, l.y, l.z) * (0.25 + 0.75 * smoothstep(0.0001, 0.0, l.z));
     }
     vec3 warm = mix(vec3(1.0), light, 0.5);
     float facing = max(0.0, -dot(n, d));
@@ -1029,7 +1162,7 @@ const BODY_FS = `
       if (k > 0.0) lit *= 1.0 - 0.6 * smoothstep(ring.x, ring.x + 0.08, at) * smoothstep(ring.y, ring.y - 0.08, at);
     }
     c = c * warm * (lit * 1.7 + 0.012) + own;
-    c += shine * warm * pow(max(0.0, dot(reflect(d, n), sun)), 40.0) * 0.8 * step(0.0, day);
+    c += shine * warm * pow(max(0.0, dot(reflect(d, n), sun)), 40.0) * 0.45 * step(0.0, day);
     c += air * pow(1.0 - facing, 3.0) * smoothstep(-0.25, 0.5, day) * 0.9;
     vec4 all = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * cover;
     all.rgb += air * exp((1.0 - max(r, 1.0)) * 28.0) * (1.0 - cover) * smoothstep(-0.2, 0.6, dot(normalize(p), sun)) * 0.6;
@@ -1051,7 +1184,6 @@ const BODY_FS = `
   }`;
 // ---- Shaders for the ground. Places are in radii of the planet, as seen from its own axes. ----
 
-const SHELL = 1.011;                   // how high the clouds are
 const AIR = `
   uniform vec3 viewer, sun, light; uniform vec4 air;   // air: its colour, and how much there is
   // Sunlight at a place where the sun stands this high: gone at night, and red at dusk.
@@ -1094,12 +1226,13 @@ const SHELL_FS = `
       float t = part < 1.5 ? sqrt(s) - b : -b - sqrt(s);
       vec3 q = (viewer + d * t) / ${SHELL};
       float white = cloud(q * vec3(3.0, 5.0, 3.0) + seed + 17.0);
-      if (t < 0.5) white += ((noise(q * 190.0 + time * 0.02) - 0.5) * 0.08 + (noise(q * 470.0) - 0.5) * 0.05 + (noise(q * 1200.0) - 0.5) * 0.03 + (noise(q * 3100.0) - 0.5) * 0.02) * smoothstep(0.5, 0.15, t);
+      if (t < 0.7) white += ((noise(q * 190.0 + time * 0.02) - 0.5) * 0.08 + (noise(q * 470.0) - 0.5) * 0.05 + (noise(q * 1200.0) - 0.5) * 0.03 + (noise(q * 3100.0) - 0.5) * 0.02) * smoothstep(0.7, 0.03, t);
       white = smoothstep(0.50, 0.70, white) * 0.9;
       vec3 c = mix(vec3(1.0), light, 0.4) * dusk(dot(q, sun)) * (part < 1.5 ? 1.15 - 0.55 * white : 1.4) + 0.015;
       float veil = part < 1.5 ? exp(-t * 4.0) : 1.0;
       vec4 puff = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * white * veil * smoothstep(0.0, 0.003, t);
       all = puff + all * (1.0 - puff.a);
+      if (part > 1.5) all /= 1.0 - puff.a * (1.0 - fade);              // together with the painted clouds behind, no thinner than either
     }
     all.rgb += (hash(gl_FragCoord.xyx) - 0.5) / 255.0 * step(0.01, all.a);
     gl_FragColor = all * fade;
@@ -1176,12 +1309,14 @@ const GAS_FS = `
   }`;
 const GROUND_VS = `
   attribute vec4 at, glow, coarse; attribute float extra;   // place and noise; slope and height; both again, before splitting
-  ${PLACE} uniform float level;
+  ${PLACE} uniform float level, fresh;
   varying vec3 way, q, slope, near; varying vec3 data;
+  invariant gl_Position;
   void main() {
     q = middle + at.xyz;
     near = at.xyz;
     float gone = smoothstep(0.62, 0.95, length(offset + at.xyz + q * max(glow.w, level)) / reach);
+    gone = max(gone, fresh);
     float height = mix(glow.w, coarse.w, gone);
     way = offset + at.xyz + q * max(height, level);
     slope = mix(glow.xyz, coarse.xyz, gone);
@@ -1192,21 +1327,23 @@ const GROUND_VS = `
 const GROUND_FS = `
   precision highp float;
   varying vec3 way, q, slope, near; varying vec3 data;
-  uniform vec3 low, high, accent, base[9]; uniform float swell[10]; uniform float kind, seed, pixel, fade, time; ${SOLID} ${AIR}
+  uniform vec3 low, high, accent, base[9]; uniform float swell[10]; uniform float kind, seed, pixel, fade, time; ${SOLID} ${AIR} ${LAND}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
   vec3 turned[9];
-  float grain(vec3 from, float often, vec3 near) {
-    if (px * often > 0.35) return 0.0;
-    vec3 p = from + near * often;
-    p += 0.2 * sin(p.yzx * 1.695797);                 // bend the grid, or its squares show. 78 waves fit in the 289 after which the noise repeats.
-    return (noise(p) - 0.5) * smoothstep(0.35, 0.1, px * often);
-  }
+  float grain(vec3 from, float often, vec3 near) { return speckle(from + near * often, often, px); }
   void main() {
-    float away = length(way), g = data.x, h = data.y;
+    float away = length(way), g = data.x, h = data.y, fine = data.z;
     vec3 d = way / away, up = normalize(q), n = normalize(slope), c, own = vec3(0.0);
     px = away * pixel;
+    // From high up, the corners of the ground are too far apart to draw a coast between.
+    float exact = smoothstep(0.0000015, 0.00001, px);
+    if (exact > 0.0) {
+      vec3 l = land(up, seed, kind, px);
+      g = mix(g, l.x, exact); fine = mix(fine, l.y, exact);
+      if (kind > 1.5) h = mix(h, l.z, exact);
+    }
     turned[0] = near;
     mat3 twist = mat3(${TWIST.map(v => v.toFixed(9))});
     turned[1] = twist * turned[0]; turned[2] = twist * turned[1]; turned[3] = twist * turned[2];
@@ -1214,25 +1351,18 @@ const GROUND_FS = `
     else turned[4] = turned[5] = turned[6] = turned[7] = turned[8] = near;    // too far away for these to show
     float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), rough = 0.0;
     if (kind < 1.5 || kind > 2.5 || h > -0.0002)       // not needed for deep water
-      rough = 0.8 * grain(base[0], 170.0, turned[0]) + 0.8 * grain(base[1], 830.0, turned[1]) + 0.7 * grain(base[2], 4100.0, turned[2]) + 0.6 * grain(base[3], 19000.0, turned[3])
+      rough = 0.55 * grain(base[0], 170.0, turned[0]) + 0.8 * grain(base[1], 830.0, turned[1]) + 0.7 * grain(base[2], 4100.0, turned[2]) + 0.6 * grain(base[3], 19000.0, turned[3])
         + 0.6 * grain(base[4], 90000.0, turned[4]) + 0.6 * grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6]) + 0.5 * grain(base[7], 9000000.0, turned[7]) + 0.4 * grain(base[8], 42000000.0, turned[8]);
     float mirror = 0.0, blur = 0.0, sunny = dot(up, sun);
     if (kind < 1.5) {                                  // rock and ice
-      c = mix(low, high, smoothstep(0.3, 0.68, g * 0.7 + data.z * 0.3 + rough * 0.12));
-      c = mix(c, accent, smoothstep(0.80, 0.90, abs(up.y) + 0.25 * (g - 0.5)) * 0.8);
-      c *= 1.0 - 0.45 * smoothstep(0.62, 0.72, noise(q * 8.0 + seed));
+      c = rocky(low, high, accent, up, g, fine, rough, seed);
       c = mix(c, low * 0.8 + 0.05, steep * 0.6) * (1.0 + 0.7 * rough);
     } else if (kind < 2.5) {
-      float ice = smoothstep(0.80, 0.85, abs(up.y) + 0.3 * (g - 0.5));
+      float ice = ice_(up, g);
       // A less even waterline than the triangles of the ground would give.
       h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * 0.0000004 * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
-        c = mix(high, accent, smoothstep(0.52, 0.68, g + rough * 0.06));
-        c = mix(c, mix(vec3(0.72, 0.62, 0.42), accent, 0.25), smoothstep(0.00001, 0.000005, h + rough * 0.000003))
-          * (1.0 - 0.35 * smoothstep(0.0000004, 0.00000005, h));       // a beach
-        c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice));                                  // bare rock
-        c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(0.0032, 0.0043, h + rough * 0.0007) * (1.0 - 0.75 * steep));     // snow
-        c = mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
+        c = dry(high, accent, g, h, rough, steep, ice);
       } else {
         n = up;
         mirror = 1.0 - ice;
@@ -1249,9 +1379,7 @@ const GROUND_FS = `
           blur += steepness * steepness * (1.0 - seen * seen) * 0.35;
         }
         n = normalize(n);
-        // Light fades on its way through the water: red first, blue last.
-        vec3 through = exp(h * 30000.0 * vec3(3.0, 1.0, 0.8) - vec3(0.25, 0.05, 0.03)), bed = mix(vec3(0.50, 0.43, 0.30), accent, 0.2) * (1.0 + 0.25 * rough);
-        c = mix(low * 0.42 + vec3(0.0, 0.006, 0.010), bed * 0.8, through);
+        c = water(low, accent, h, rough);
         if (h > -0.0000003 && px < 0.0000001) {          // foam, along the shore only
           float wash = sin(-h * 10000000.0 + time * 0.9 + 5.0 * noise(base[5] + turned[5] * 430000.0));
           float froth = smoothstep(0.35, 0.75, noise(base[6] + turned[6] * 2000000.0 + time * 0.2) * 0.6 + noise(base[7] + turned[7] * 9000000.0) * 0.4 + 0.25 * wash);
@@ -1260,9 +1388,8 @@ const GROUND_FS = `
         c = mix(c, vec3(0.85, 0.9, 0.95), ice);
       }
     } else {                                           // a crust with rivers of lava
-      float crack = 1.0 - abs(data.z - 0.48) * 14.0;
       c = mix(low, high, g + rough * 0.5) * (1.0 + rough);
-      own = accent * (pow(max(crack, 0.0), 2.0) + 0.5 * smoothstep(0.58, 0.72, g) * smoothstep(0.0010, 0.0, h)) * 1.3;
+      own = molten(accent, g, fine, h);
       if (h > 0.0) own *= 0.25 + 0.75 * smoothstep(0.0001, 0.0, h);
       else {
         n = up;
@@ -1287,6 +1414,8 @@ const GROUND_FS = `
     c = mix(c, veil.rgb, veil.a);
     gl_FragColor = vec4(sqrt(1.0 - exp(-c * 1.3)), 1.0) * fade;
   }`;
+// From 0 at the one distance to 1 at the other, at the pace at which a viewer gets there.
+const nearing = (ratio, from, to) => 1 - smooth(Math.log(to - 1), Math.log(from - 1), Math.log(Math.max(1e-9, ratio - 1)));
 function drawSystems(turning) {
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   const seen = p => see(turning, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
@@ -1327,12 +1456,12 @@ function drawSystems(turning) {
       const pixel = Math.hypot(...c) / (focal * dpr), size = Math.max(r, pixel * 0.8);    // never too small to see
       let shown = 0;
       if (ground && ground.look === look) {
-        shown = ground.shown * (1 - smooth(6, 9, anchor.ratio));
+        shown = ground.shown * nearing(anchor.ratio, 9, 2);            // slowly, because the two do not look the same
       }
       const spot = shown < 1 && spotOf(c, size * (look.kind === STAR ? 7 : Math.max(1.15, look.ring[1])));
       const toSun = look.kind === STAR ? [0, 0, 1] : unit(at.map((x, i) => bodies[0].at[i] - x));
       if (spot) paint(look, r, c, spot, pixel, size, toSun);
-      const sunk = look.kind === GIANT && anchor && anchor.look === look ? 1 - smooth(1.15, 1.3, anchor.ratio) : 0;
+      const sunk = look.kind === GIANT && anchor && anchor.look === look ? nearing(anchor.ratio, look.ring[0] || 2.2, 1.12) : 0;
       if (sunk) {
         closeUp(look, turning, toSun, d.color.slice(0, 3), fade * sunk)(gasView);
         attach(corners, 2);
@@ -1366,7 +1495,596 @@ function program(vs, fs) {
   return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
 }
 
-let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+// ---- Inside: under the ground there are grains, in the grains molecules, in those atoms, and in an atom its nucleus. ----
+// Far too small to have a place in the world outside, which stands still meanwhile. Places are
+// in grains first, and then in the distance between two atoms, on axes that stay the same.
+
+const ENTER = 40, BELOW = 9;           // how high above the grains, and above the atoms, the viewer comes in
+const SIGHT = 11;                      // how far away atoms can be seen
+const NUCLEON = 1e-4;                  // really ten times smaller still, but that is a long way through nothing
+const ROCKY = 0, MOLTEN = 1, WATER = 2, ICE = 3, GAS = 4;      // what the ground is made of
+const H_ = 0, HE = 1, O_ = 2, SI = 3;
+const ELEMENTS = [{ r: 0.38, protons: 1, neutrons: 0, color: [0.62, 0.80, 1.00], shells: [[1, 0.30, 0]] },
+  { r: 0.42, protons: 2, neutrons: 2, color: [0.45, 1.00, 0.80], shells: [[2, 0.24, 0]] },
+  { r: 0.62, protons: 8, neutrons: 8, color: [1.00, 0.30, 0.20], shells: [[2, 0.07, 0], [2, 0.42, 0], [4, 0.46, 1]] },
+  { r: 0.66, protons: 14, neutrons: 14, color: [1.00, 0.74, 0.36], shells: [[2, 0.04, 0], [8, 0.20, 1], [2, 0.55, 0], [2, 0.60, 1]] }];
+const ELECTRON_DOTS = 9000;
+let inner = null, ghost = null;        // where the viewer is inside the ground; and the same, fading, once they have left
+let heading = null, diving = false;    // where the flying keys lead; and whether the viewer chose to look down at the ground
+
+const toGrid = v => inner.axes.map(a => dot3(a, v));
+const fromGrid = v => [0, 1, 2].map(i => inner.axes[0][i] * v[0] + inner.axes[1][i] * v[1] + inner.axes[2][i] * v[2]);
+const plus = (a, b, by = 1) => a.map((x, i) => x + b[i] * by);
+
+// Eight random numbers for a place on a grid, the same as in the shader.
+function dice(c, salt) {
+  const [i, j, k] = c.map(x => x - 289 * Math.floor(x / 289)), a = PERM[PERM[PERM[i + 100 * salt] + j] + k];
+  return Array.from({ length: 8 }, (_, n) => PERM[a + n] / 289);
+}
+
+// The nearest grain: how far it is to its surface, and which way that faces.
+function grainAt(p) {
+  let best = { gap: 9, normal: inner.up };
+  for (let n = 0; n < 16; n++) {
+    const salt = n >> 3, c = p.map((x, i) => Math.floor(x - salt / 2 - 0.5) + (n >> i & 1)), v = dice(c, salt);
+    const off = inner.round ? [v[0], v[1], v[3]].map(x => 0.2 * x - 0.1) : [0, 0, 0];
+    const [x, y, z] = p.map((x, i) => x - c[i] - 0.5 - salt / 2 - off[i]);
+    if (dot3(inner.up, plus(p, [x, y, z], -1)) > 0.5 * v[7] - 0.6) continue;
+    if (inner.round) {
+      const l = Math.hypot(x, y, z) || 1, gap = l - 0.16 - 0.24 * v[2];
+      if (v[6] < 0.6 && gap < best.gap) best = { gap, normal: [x / l, y / l, z / l] };
+      continue;
+    }
+    const ca = Math.cos(v[0] * 2 * Math.PI), sa = Math.sin(v[0] * 2 * Math.PI), cb = Math.cos(v[1] * 2 * Math.PI), sb = Math.sin(v[1] * 2 * Math.PI);
+    const y1 = sa * x + ca * y, q = [ca * x - sa * y, cb * y1 - sb * z, sb * y1 + cb * z];
+    let gap = -9, face;
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1], [1, 1, -1], [1, -1, 1], [-1, 1, 1]].forEach((f, i) => {
+      const l = Math.hypot(...f), s = dot3(f, q) / l, out = Math.abs(s) - (i < 3 ? 0.27 + 0.13 * v[2 + i] : 0.29 + 0.11 * v[i < 6 ? 2 + i : 2]);
+      if (out > gap) { gap = out; face = f.map(x => x * Math.sign(s) / l); }
+    });
+    if (gap >= best.gap) continue;
+    const [fx, fy, fz] = face, back = cb * fy + sb * fz;
+    best = { gap, normal: [ca * fx + sa * back, ca * back - sa * fx, cb * fz - sb * fy] };
+  }
+  return best;
+}
+
+// Into the ground of the planet, or out of the clouds of a gas planet into a single drop.
+function goInside() {
+  const { look, local, at, d } = anchor, normal = unit(eye.map((v, i) => v - at[i]));
+  let kind = GAS;
+  if (solid(look)) {
+    const dry = survey(look, ...local) > 0;
+    kind = look.kind === ROCK ? (look.icy ? ICE : ROCKY) : look.kind === LAVA ? (dry ? ROCKY : MOLTEN)
+      : polar(local, land.large) > 0.5 ? ICE : dry ? ROCKY : WATER;
+  }
+  // The grains lie along the slope of the ground.
+  let slope = normal;
+  if (solid(look)) {
+    const by = 6e-6, h = way => heightAt(look, unit(plus(local, way, by))), [a, b] = plane(local);
+    const lean = [a, b].map(way => (h(way.map(x => -x)) - h(way)) / (2 * by)), much = Math.min(1, 0.7 / (Math.hypot(...lean) || 1)), own = axes(look);
+    const q = plus(plus(local, a, lean[0] * much), b, lean[1] * much);
+    slope = unit([0, 1, 2].map(i => own[0][i] * q[0] + own[1][i] * q[1] + own[2][i] * q[2]));
+  }
+  const [u, v] = plane(normal), tilted = [0, 1, 2].map(i => [TWIST[i], TWIST[i + 3], TWIST[i + 6]]);
+  inner = { level: 0, kind, round: kind === WATER || kind === GAS, axes: tilted.map(t => u.map((_, i) => t[0] * u[i] + t[1] * normal[i] + t[2] * v[i])),
+            time: 0, melt: 0, gate: 0, pace: 1, colors: look.colors, light: d.color.slice(0, 3), atoms: [], cells: new Map() };
+  inner.up = toGrid(slope);
+  inner.sun = toGrid(unit(at.map((x, i) => [d.x, d.y, d.z][i] - x)));
+  inner.at = plus([0, 0, 0].map(() => between(-1000, 1000)), inner.up, 0);
+  inner.at = plus(inner.at, inner.up, ENTER - dot3(inner.at, inner.up));
+  speed = [0, 0, 0];
+}
+
+// Through the surface of a grain. However it faces, up must lead out again.
+function enterGrain(normal) {
+  const rise = dot3(normal, inner.up);
+  if (rise < 0.4) normal = plus(unit(plus(normal, inner.up, -rise)).map(x => x * 0.917), inner.up, 0.4);
+  Object.assign(inner, { level: 1, outside: inner.at, normal, at: normal.map(x => x * BELOW), melt: 0 });
+  inner.cells.clear();
+  speed = [0, 0, 0];
+}
+
+// The atoms in one cell of the crystal or liquid. Atoms of one molecule move together.
+const SITES = [[0, 0, 0], [0, 2, 2], [2, 0, 2], [2, 2, 0]], BONDS = [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]];
+const sizeOfCell = kind => kind === WATER ? 2.1 : kind === GAS ? 2.6 : 4.6;
+function atomsIn(cell) {
+  const key = cell.join(), known = inner.cells.get(key);
+  if (known) return known;
+  const { kind } = inner, size = sizeOfCell(kind), list = [], corner = cell.map(x => x * size), v = dice(cell, 0), w = dice(cell, 1);
+  const add = (at, element, middle, phase) => { if (dot3(middle, inner.normal) < 0) list.push({ home: at, middle, element, phase }); };
+  const any = (a, b) => { const y = 2 * a - 1, l = Math.sqrt(1 - y * y); return [l * Math.cos(b * 6.283), y, l * Math.sin(b * 6.283)]; };
+  if (kind === WATER || kind === GAS) {
+    const middle = corner.map((x, i) => x + size * (0.5 + 0.4 * (v[i] - 0.5))), a = any(v[3], v[4]), phase = v[5] * 40;
+    if (kind === GAS && v[6] < 0.15) add(middle, HE, middle, phase);
+    else if (kind === GAS) for (const s of [-0.24, 0.24]) add(plus(middle, a, s), H_, middle, phase);
+    else {
+      const [b] = plane(a);            // 104.5 degrees between the two
+      add(middle, O_, middle, phase);
+      for (const s of [-1, 1]) add(plus(plus(middle, a, 0.55 * 0.612), b, s * 0.55 * 0.791), H_, middle, phase);
+    }
+  } else SITES.forEach((site, i) => {
+    // Every silicon atom has four oxygen atoms around it, and shares each with another. Ice is much the same.
+    const shake = (n, by) => kind === MOLTEN ? [0, 1, 2].map(k => (dice([cell[0] * 7 + n, cell[1], cell[2]], k & 1)[k + 2] - 0.5) * by) : [0, 0, 0];
+    const put = (x, element, n) => { const at = plus(corner.map((c, k) => c + x[k] * size / 4), shake(n, 0.7)); add(at, element, at, w[n % 8] * 40 + n); };
+    const heavy = kind === ICE ? O_ : SI;
+    put(site, heavy, i);
+    put(plus(site, [1, 1, 1]), heavy, i + 4);
+    BONDS.forEach((bond, k) => {
+      if (kind !== ICE) return put(plus(site, bond, 0.5), O_, 8 + 4 * i + k);
+      put(plus(site, bond, (i + k) % 2 ? 0.35 : 0.65), H_, 8 + 4 * i + k);
+    });
+  });
+  inner.cells.set(key, list);
+  return list;
+}
+
+const SWAY = [0.05, 0.16, 0.3, 0.05, 0.5];
+function findAtoms() {
+  const { at, kind, time } = inner, size = sizeOfCell(kind), n = Math.ceil(SIGHT / size), base = at.map(x => Math.floor(x / size));
+  if (inner.cells.size > 9000) inner.cells.clear();
+  inner.atoms = [];
+  for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) for (let k = -n; k <= n; k++) {
+    const cell = [base[0] + i, base[1] + j, base[2] + k];
+    if (Math.hypot(...cell.map((c, a) => (c + 0.5) * size - at[a])) > SIGHT + size * 0.87) continue;
+    for (const a of atomsIn(cell)) {
+      const far = Math.hypot(a.middle[0] - at[0], a.middle[1] - at[1], a.middle[2] - at[2]);
+      // Close by they hold still, so that they can be flown into.
+      const sway = SWAY[kind] * smooth(1, 2.6, far), t = time * (kind === MOLTEN ? 4 : kind === GAS ? 0.5 : kind === WATER ? 0.7 : 5);
+      const x = a.home[0] + sway * Math.sin(t + a.phase), y = a.home[1] + sway * Math.sin(t * 0.83 + a.phase * 1.7), z = a.home[2] + sway * Math.sin(t * 1.13 + a.phase * 2.3);
+      const distance = Math.hypot(x - at[0], y - at[1], z - at[2]);
+      if (distance < SIGHT) inner.atoms.push({ at: [x, y, z], element: a.element, distance });
+    }
+  }
+}
+
+// Protons and neutrons, packed as closely as they go: pulled to the middle, and pushing each other away.
+const clusters = {};
+function clusterOf(element) {
+  if (clusters[element]) return clusters[element];
+  const { protons, neutrons } = ELEMENTS[element], list = [];
+  for (let i = 0; i < protons + neutrons; i++) list.push(nudge([0, 0, 0], 1).map(x => x * between(0.5, 3)));
+  if (list.length === 1) list[0] = [0, 0, 0];
+  for (let step = 0; step < 300; step++) {
+    for (const a of list) for (let i = 0; i < 3; i++) a[i] *= 0.97;
+    for (const a of list) for (const b of list) if (a !== b) {
+      const gap = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) || 1, push = Math.max(0, 1.86 - gap) / gap / 2;
+      for (let i = 0; i < 3; i++) { const by = (a[i] - b[i]) * push; a[i] += by; b[i] -= by; }
+    }
+  }
+  return clusters[element] = list.map((at, i) => ({ at: at.map(x => x * NUCLEON), proton: neutrons === 0 || i % 2 === 0 }));
+}
+
+// Fly inside the ground: at every size the pace goes by how far away the next thing is.
+function dive(dt) {
+  settling = false;
+  if (!still.matches) inner.time += dt;
+  if (moving()) { dirty = true; wake(); }
+  const m = view(), ahead = unsee(m, [0, 0, 1]), side = unsee(m, [1, 0, 0]), rise = upward();
+  const [right, sink, on] = thrust(), length = Math.hypot(right, sink, on);
+  const way = toGrid(side.map((v, i) => (v * right - rise[i] * sink + ahead[i] * on) / (length || 1)));
+  const boost = down('ShiftLeft', 'ShiftRight') ? 2.5 : 1, climbing = length > 0 && dot3(way, inner.up) > 0.5;
+  let top;
+
+  if (inner.level === 0) {
+    const height = dot3(inner.at, inner.up), near = grainAt(inner.at), left = height > 2 ? height - 1.2 : Math.max(0, near.gap);
+    inner.melt += ((climbing ? 1 : 0) - inner.melt) * (1 - Math.exp(-8 * dt));     // on the way up, the grains make room
+    // Slow down for a grain ahead, but not when only gliding along it.
+    const past = Math.min(1, 1 + dot3(way, near.normal));
+    top = climbing ? 1.4 + 0.9 * Math.abs(height) : 0.9 * left + 0.07 + 0.6 * Math.sqrt(Math.max(0, past));
+    if (!climbing && near.gap < 0.015) {
+      if (length && dot3(way, near.normal) < -0.15) return enterGrain(near.normal);
+      speed = plus(speed, near.normal, Math.max(0, -dot3(speed, near.normal)) + Math.max(0, 0.005 - near.gap));
+    }
+  } else {
+    findAtoms();
+    const height = dot3(inner.at, inner.normal), to = a => a.at.map((x, i) => x - inner.at[i]);
+    const host = inner.atoms.reduce((a, b) => !a || b.distance < a.distance ? b : a, null);
+    let left = host ? host.distance : Math.max(1, height);
+    inner.gate = 0;
+    if (host && host.distance < ELEMENTS[host.element].r) {
+      const nucleons = clusterOf(host.element), size = NUCLEON * Math.cbrt(nucleons.length);
+      let core = to(host);
+      if (host.distance < 8 * size) {
+        const near = nucleons.map(n => plus(core, n.at)).sort((a, b) => Math.hypot(...a) - Math.hypot(...b))[0];
+        core = near;
+        left = Math.hypot(...near);
+        inner.gate = 1 - smooth(1.15, 3.2, left / NUCLEON);
+        inner.core = near;
+        if (left < 1.15 * NUCLEON && !climbing) return emerge();
+      }
+      top = (length && dot3(core, way) < 0 ? 2 : 1.25) * left;
+    } else top = climbing ? 1.5 + 1.1 * Math.abs(height) : 0.9 * left;
+    if (height > BELOW + 0.3) {
+      Object.assign(inner, { level: 0, at: inner.outside, atoms: [], gate: 0 });
+      speed = [0, 0, 0];
+      return;
+    }
+  }
+  inner.pace = top;
+  const ease = still.matches ? 1 : 1 - Math.exp((!length ? -4 : -9) * dt);
+  speed = speed.map((v, i) => v + ((length ? way[i] * top * boost : 0) - v) * ease);
+  inner.at = plus(inner.at, speed, dt);
+  if (inner.level === 0 && dot3(inner.at, inner.up) > ENTER + 1) { inner = null; speed = [0, 0, 0]; return; }
+
+  // The way through the nucleus leads back to the word, still far away.
+  if (inner.gate > 0) {
+    inner.eye ??= eye;
+    const out = unit(fromGrid(inner.core));
+    eye = out.map(x => -x * wide * (12 - 5 * inner.gate));
+    nearby = [];
+  } else if (inner.eye) comeBack();
+}
+function comeBack() {
+  if (inner.eye) eye = inner.eye;
+  inner.eye = null;
+  explore();
+}
+
+function emerge() {
+  inner = null;
+  anchor = null;
+  leaveGround();
+  drag = null;
+  canvas.classList.remove('dragging');
+  held.clear();
+  tapped.clear();
+  goHome();
+  homing.time = 5;
+}
+
+// Nothing of the world outside is to be seen.
+const buried = () => !!inner && inner.gate === 0 && (inner.level === 0 ? dot3(inner.at, inner.up) < -16
+  : dot3(inner.at, inner.normal) < -1.5 || dot3(inner.outside, inner.up) < -16);
+
+function drawInside(s, fade) {
+  const turning = view(), axes = s.axes, T = axes.flatMap(a => see(turning, a));      // from the axes in here to what the viewer sees
+  const height = s.level ? dot3(s.at, s.normal) : 0, cover = s.level ? 1 - smooth(-1.5, 3, height) : 0;
+  const [low, high, accent] = s.colors;
+  fade *= 1 - s.gate;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const start = ({ p, u }, one, three) => {
+    gl.useProgram(p);
+    gl.uniformMatrix3fv(u('turn'), false, T);
+    gl.uniform2f(u('half_'), W / 2, H / 2);
+    for (const name in one) gl.uniform1f(u(name), one[name]);
+    for (const name in three) gl.uniform3fv(u(name), three[name]);
+  };
+  const mist = { [ROCKY]: low.map(x => x * 0.12), [MOLTEN]: accent.map(x => x * 0.55), [WATER]: low.map((x, i) => x * 0.8 + [0.0, 0.03, 0.06][i]),
+                 [ICE]: high.map((x, i) => x * [0.10, 0.17, 0.26][i]), [GAS]: high.map((x, i) => x * 0.22 + low[i] * 0.1) }[s.kind];
+  if (cover < 1) {
+    const at = s.level ? s.outside : s.at, depth = dot3(at, s.up), cell = at.map(Math.floor);
+    start(grainView, { focal, fade: fade * (1 - smooth(12, ENTER, depth)), depth, round_: s.round ? 1 : 0, molten: s.kind === MOLTEN ? 1 : 0,
+                       melt: s.melt, thick: s.round ? 0.16 : 0.2, icy: s.kind === ICE ? 1 : 0 },
+      { cell: cell.map(x => x - 289 * Math.floor(x / 289)), part: at.map((x, i) => x - cell[i]), up: s.up, sun: s.sun, light: s.light, low, high, accent, mist });
+    attach(corners, 2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  if (!s.level) return void gl.blendFunc(gl.ONE, gl.ONE);
+
+  // Around the nucleus it is dark, and the other atoms are far away.
+  const seen = p => see(T, p.map((x, i) => x - s.at[i])), host = s.atoms.reduce((a, b) => !a || b.distance < a.distance ? b : a, null);
+  const near = host ? host.distance / ELEMENTS[host.element].r : 9, open = smooth(0.02, 1.1, near), dim = (0.25 + 0.75 * open) * (0.3 + 0.7 * smooth(0.001, 0.02, near));
+  start(mistView, { fade: fade * cover, focal }, { mist: mist.map(x => x * (0.12 * smooth(0.0005, 0.02, near) + 0.5 * open)), up: s.up });
+  attach(corners, 2);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  let n = 0;
+  // Corners in the order of two triangles.
+  const put = (c, r, color, alpha, style) => {
+    if (n >= MAX_BALLS) return;
+    let o = 66 * n++;
+    for (let i = 0; i < 6; i++) {
+      balls[o++] = c[0]; balls[o++] = c[1]; balls[o++] = c[2];
+      balls[o++] = color[0]; balls[o++] = color[1]; balls[o++] = color[2]; balls[o++] = alpha;
+      balls[o++] = i === 1 || i > 3 ? 1 : -1; balls[o++] = i === 2 || i === 3 || i === 5 ? 1 : -1; balls[o++] = r; balls[o++] = style;
+    }
+  };
+  const flush = () => {
+    if (!n) return;
+    start(ballView, { focal, time: s.time % 1000 }, { sun: see(T, s.up) });
+    gl.bindBuffer(gl.ARRAY_BUFFER, ballBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, balls.subarray(0, 66 * n), gl.DYNAMIC_DRAW);
+    for (const [i, size, from] of [[0, 3, 0], [1, 4, 12], [2, 4, 28]]) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, size, gl.FLOAT, false, 44, from);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 6 * n);
+    gl.disableVertexAttribArray(2);
+    n = 0;
+  };
+  const enter = 1 - smooth(5, BELOW, height), wideX = W / 2 / focal, wideY = H / 2 / focal, inside = [];
+  for (const a of s.atoms.sort((a, b) => b.distance - a.distance)) {
+    const c = seen(a.at), { r, color } = ELEMENTS[a.element], distance = Math.hypot(...c);
+    if (distance < 2.2 * r) inside.push({ ...a, c, r, color, distance });
+    const alpha = (1 - smooth(SIGHT * 0.6, SIGHT, distance)) * smooth(1.05, 2.1, distance / r) * enter * dim * fade;
+    if (alpha < 0.004 || c[2] < -r || Math.abs(c[0]) - c[2] * wideX > r * 1.6 || Math.abs(c[1]) - c[2] * wideY > r * 1.6) continue;
+    const shade = Math.exp(-distance * 0.13);
+    put(c, r, color.map(x => x * shade), alpha, 0);
+  }
+  flush();
+
+  for (const { at, c, r, color, distance, element } of inside) {
+    const show = (1 - smooth(1.2, 2.2, distance / r)) * enter * fade;
+    // The cloud of electrons: random dots again, more of them where an electron is more likely to be.
+    gl.blendFunc(gl.ONE, gl.ONE);
+    start(cloudView, { focal, fade: show * (0.35 + 0.65 * smooth(0.002, 0.3, distance / r)), scale: r, time: s.time % 1000, dot_: dpr }, { middle: c });
+    attach(electronBuffer);
+    gl.drawArrays(gl.POINTS, element * ELECTRON_DOTS, ELECTRON_DOTS);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    // A nucleus is a spark until it is close enough to see what it is made of.
+    const nucleons = clusterOf(element), size = NUCLEON * Math.cbrt(nucleons.length), pixel = distance / focal;
+    const spark = Math.max(size * 5, 16 * pixel), sharp_ = smooth(1, 5, size / pixel);
+    if (distance > spark * 1.05) put(c, spark, [1, 0.82, 0.6], show * (1 - 0.75 * sharp_), 2);
+    if (sharp_ > 0) {
+      const all = nucleons.map((v, i) => ({ ...v, i, c: plus(c, see(T, v.at)) })).sort((a, b) => Math.hypot(...b.c) - Math.hypot(...a.c));
+      // They overlap, like everything that small.
+      const first = Math.hypot(...all[all.length - 1].c);
+      for (const { c, i, proton } of all) {
+        const behind = smooth(3, 4.5, (Math.hypot(...c) - first) / NUCLEON);     // hidden by the others
+        if (behind < 1 && Math.hypot(...c) > 1.16 * NUCLEON) put(c, 1.12 * NUCLEON, proton ? [1, 0.40, 0.14] : [0.30, 0.42, 1], show * sharp_ * (1 - behind), 1 + i / 64);
+      }
+      flush();
+      // And what comes out of nothing in there, and is gone again.
+      gl.blendFunc(gl.ONE, gl.ONE);
+      attach(electronBuffer);
+      for (const { c, i, proton } of all) {
+        start(cloudView, { focal, fade: show * sharp_ * 0.8 / Math.sqrt(all.length), scale: 1.7 * NUCLEON, time: s.time * 2 % 1000, dot_: dpr * 0.8 }, { middle: c });
+        gl.drawArrays(gl.POINTS, (proton ? SI : H_) * ELECTRON_DOTS + i * 300, 300);
+      }
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    flush();
+  }
+  gl.blendFunc(gl.ONE, gl.ONE);
+}
+
+// Where the electrons of each element are likely to be. The first shells are round, others have lobes.
+function electronDots() {
+  const dots = new Float32Array(7 * ELECTRON_DOTS * ELEMENTS.length);
+  ELEMENTS.forEach(({ shells, color }, e) => {
+    const total = shells.reduce((sum, [many]) => sum + many, 0);
+    for (let i = 0; i < ELECTRON_DOTS;) {
+      let u = Math.random() * total;
+      const [, size, lobes] = shells.find(([many]) => (u -= many) < 0) || shells[0], way = nudge([0, 0, 0], 1);
+      if (lobes && Math.random() > way[i % 3] ** 2) continue;
+      const r = -size / 3 * Math.log(Math.random() * Math.random() * Math.random());
+      if (r > 1.15) continue;
+      const pale = 0.35 + 0.4 * Math.random();
+      dots.set([...way.map(x => x * r), ...color.map(c => c + (1 - c) * pale * (r < 0.15 ? 1 : 0.6)), magnitude(0.12, 2, 1.6)], 7 * (e * ELECTRON_DOTS + i++));
+    }
+  });
+  return dots;
+}
+
+const GRAIN_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 cell, part, up, sun, light, low, high, accent, mist;
+  uniform float focal, fade, depth, round_, molten, melt, thick, icy; ${SOLID}
+  float t_; vec3 n_; vec4 v_, w_; float edge_, chord_;    // the nearest grain so far
+  void dice(vec3 c, float salt, out vec4 v, out vec4 w) {
+    c -= 289.0 * floor((c + 0.5) / 289.0);
+    float a = perm(vec4(perm(vec4(perm(vec4(c.x + 100.0 * salt)).x + c.y)).x + c.z)).x;
+    v = perm(a + vec4(0.0, 1.0, 2.0, 3.0)) / 289.0; w = perm(a + vec4(4.0, 5.0, 6.0, 7.0)) / 289.0;
+  }
+  void grain(vec3 c, float salt, vec3 d) {
+    vec3 o = part - c - 0.5 - salt * 0.5;              // the viewer, as seen from the grain
+    float along = dot(o, d), s = along * along - dot(o, o) + 0.36;
+    if (s < 0.0 || -along + sqrt(s) < 0.0) return;
+    vec4 v, w;
+    dice(cell + c, salt, v, w);
+    if (round_ > 0.5) { o -= 0.2 * v.xyw - 0.1; along = dot(o, d); }
+    if (depth - dot(up, o) > 0.5 * w.w - 0.6) return;
+    float room = mix(1.0, smoothstep(0.45, 1.3, length(o)), melt);
+    if (room < 0.02) return;
+    if (round_ > 0.5) {
+      float r = (0.16 + 0.24 * v.z) * room; s = along * along - dot(o, o) + r * r;
+      if (w.z >= 0.6 || s < 0.0) return;
+      float t = -along - sqrt(s);
+      if (t < 0.0 || t > t_) return;
+      t_ = t; n_ = (o + d * t) / r; v_ = v; w_ = w; edge_ = 1.0; chord_ = 2.0 * sqrt(s);
+      return;
+    }
+    float ca = cos(v.x * 6.2831853), sa = sin(v.x * 6.2831853), cb = cos(v.y * 6.2831853), sb = sin(v.y * 6.2831853);
+    mat3 m = mat3(ca, cb * sa, sb * sa, -sa, cb * ca, sb * ca, 0.0, -sb, cb);
+    vec3 p = m * o, q = m * d, h = (0.27 + 0.13 * vec3(v.zw, w.x)) * room;
+    vec4 g = (0.29 + 0.11 * vec4(w.y, w.z, w.w, v.z)) * room;
+    const mat4 F = mat4(1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    vec4 p4 = F * vec4(p, 0.0) * 0.57735027, q4 = F * vec4(q, 0.0) * 0.57735027;
+    q += vec3(1e-6); q4 += vec4(1e-6);
+    vec3 a = (-sign(q) * h - p) / q, b = (sign(q) * h - p) / q;
+    vec4 a4 = (-sign(q4) * g - p4) / q4, b4 = (sign(q4) * g - p4) / q4;
+    float t = max(max(max(a.x, a.y), a.z), max(max(a4.x, a4.y), max(a4.z, a4.w)));
+    float e = min(min(min(b.x, b.y), b.z), min(min(b4.x, b4.y), min(b4.z, b4.w)));
+    if (t > e || t < 0.0 || t > t_) return;
+    vec3 n = -sign(q) * step(t, a);
+    if (dot(n, n) < 0.5) {
+      vec4 k = -sign(q4) * step(t, a4);
+      n = vec3(k.x + k.y + k.z - k.w, k.x + k.y - k.z + k.w, k.x - k.y + k.z + k.w) * 0.57735027;
+    }
+    // How far it is from here to the edge of this face.
+    vec3 x = h - abs(p + q * t); vec4 y = g - abs(p4 + q4 * t);
+    x += step(t, a); y += step(t, a4);                 // not of the face itself
+    t_ = t; n_ = normalize(n) * m; v_ = v; w_ = w; chord_ = e - t;
+    edge_ = min(min(min(x.x, x.y), x.z), min(min(y.x, y.y), min(y.z, y.w)));
+  }
+  void walk(float salt, vec3 d, float from) {
+    vec3 at = part - salt * 0.5 + d * from, c = floor(at), way = sign(d) + step(abs(d), vec3(0.0)), each = 1.0 / max(abs(d), vec3(1e-6));
+    vec3 next = (way * (c - at) + way * 0.5 + 0.5) * each;
+    for (int i = 0; i < 26; i++) {
+      grain(c, salt, d);
+      float t = min(min(next.x, next.y), next.z);
+      if (from + t > t_ || depth + dot(up, d) * (from + t) > 1.2 && dot(up, d) > 0.0) break;
+      vec3 s = step(next, vec3(t));
+      c += way * s; next += each * s;
+    }
+  }
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
+    float climb = dot(d, up), from = 0.0;
+    if (depth > 0.8) { if (climb > -0.001) discard; from = (depth - 0.8) / -climb; }
+    t_ = 1e4;
+    if (from < 160.0) { walk(0.0, d, from); walk(1.0, d, from); }
+    bool hit = t_ < 1e3;
+    float end = hit ? t_ : 1e3, under = depth > 0.0 ? (climb < 0.0 ? max(0.0, end - depth / -climb) : 0.0) : (climb > 0.0 ? min(end, -depth / climb) : end);
+    float veil = 1.0 - exp(-under * thick), sky = exp(min(0.0, depth) * 0.35);
+    vec3 c = vec3(0.0), fog = mist * (0.55 + 0.45 * climb + 0.8 * sky * max(climb, 0.0));
+    if (hit) {
+      vec3 at = part + d * t_ + cell;
+      float lamp = max(0.0, -dot(n_, d)), sunny = max(0.0, dot(n_, sun)) * smoothstep(-0.05, 0.15, dot(up, sun)) * sky;
+      vec3 lit = light * sunny * 1.5 + 0.10 + 0.25 * sky * (0.5 + 0.5 * dot(n_, up)) + vec3(1.0, 0.95, 0.88) * lamp * 1.1 / (1.0 + 0.5 * t_ * t_);
+      float shine = pow(lamp, 24.0) / (1.0 + t_ * t_) + pow(max(0.0, dot(reflect(d, n_), sun)), 40.0) * sunny;
+      if (round_ > 0.5) {
+        float rim = pow(1.0 - lamp, 3.0);
+        c = mist * 1.2 + mix(high, vec3(1.0), 0.6) * (rim * 0.55 + 0.05) * (0.4 + lit) + shine * 0.7 + mist * 2.0 * max(0.0, dot(n_, -up));
+      } else {
+        float rough = noise(at * 23.0) * 0.5 + noise(at * 71.0) * 0.3 * smoothstep(3.0, 0.5, t_) + noise(at * 310.0) * 0.3 * smoothstep(0.5, 0.05, t_);
+        vec3 own = mix(mix(low, high, 0.25 + 0.75 * v_.w), accent, step(0.8, w_.y) * 0.7);
+        own = mix(own, vec3(0.78, 0.9, 1.0), icy * 0.6);
+        c = own * lit * (0.65 + 0.6 * rough) + shine * (0.35 + 0.5 * icy);
+        float line = smoothstep(0.022 + 0.002 * t_, 0.0, edge_);
+        c += own * line * lit * 0.8 + own * exp(-chord_ * 5.0) * (0.12 + 0.3 * icy);   // thin edges let light through
+        c += accent * molten * (0.25 + line * 0.7 + 0.9 * smoothstep(0.55, 0.75, noise(at * 5.0)));
+      }
+    }
+    c = mix(c, fog, veil);
+    float a = hit ? 1.0 : veil;
+    // Too far away to tell the grains apart, they become plain ground, all the way to the horizon.
+    float plain = depth > 0.0 && climb < 0.0 ? (hit ? smoothstep(50.0, 150.0, t_) : smoothstep(0.0, 0.8, depth) * smoothstep(6.0, 22.0, depth / -climb)) : 0.0;
+    if (plain > 0.0) {
+      float far_ = depth / -climb, tiny = far_ / focal;      // tiny: the size of a pixel there
+      vec3 at = part + d * far_ + cell;
+      float speck = (noise(at * 1.7) - 0.5) * smoothstep(0.6, 0.15, tiny / max(-climb, 0.05)) + (noise(at * 0.13) - 0.5) * 0.4 * smoothstep(8.0, 2.0, tiny / max(-climb, 0.05));
+      vec3 lit = light * max(0.0, dot(up, sun)) * 1.2 + 0.32, own = mix(mix(low, high, 0.62 + 0.4 * speck), accent, 0.14);
+      own = mix(own, vec3(0.78, 0.9, 1.0), icy * 0.6);
+      vec3 ground = round_ > 0.5 ? (mist * 1.1 + mix(high, vec3(1.0), 0.6) * 0.05 * (0.4 + lit)) * (1.0 + speck)
+        : own * lit * 0.8 * (1.0 + 0.7 * speck) + accent * molten * (0.42 + 0.5 * speck);
+      c = mix(c, ground, plain);
+      a = mix(a, 1.0, plain) * smoothstep(0.0, 0.012, -climb);
+    }
+    c = sqrt(1.0 - exp(-c * 1.5)) + (hash(gl_FragCoord.xyx) - 0.5) / 255.0;
+    gl_FragColor = vec4(c, 1.0) * a * fade;
+  }`;
+const MIST_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 mist, up; uniform float focal, fade; ${NOISE}
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
+    vec3 c = sqrt(1.0 - exp(-mist * (0.6 + 0.4 * dot(d, up)))) + (hash(gl_FragCoord.xyx) - 0.5) / 255.0;
+    gl_FragColor = vec4(c, 1.0) * fade;
+  }`;
+// Atoms as soft balls of cloud (kind 0), protons and neutrons (from 1, with a number for each), and a spark (2).
+const BALL_VS = `
+  attribute vec3 at; attribute vec4 glow, coarse;    // coarse: which corner, the radius, and the kind of ball
+  uniform vec2 half_; uniform float focal; varying vec3 way, centre; varying vec4 light; varying vec2 ball;
+  void main() {
+    float away = length(at), r = coarse.z * away / sqrt(max(away * away - coarse.z * coarse.z, 0.0004 * away * away));
+    vec3 n = at / away, u = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0))), v = cross(n, u);
+    // In radii, because the smallest are too small to square.
+    vec3 p = (at + (u * coarse.x + v * coarse.y) * r) / coarse.z;
+    way = p; centre = at / coarse.z; light = glow; ball = coarse.zw;
+    gl_Position = vec4(p.xy * vec2(1.0, -1.0) * focal / half_, 0.0, p.z);
+  }`;
+const BALL_FS = `
+  precision highp float;
+  varying vec3 way, centre; varying vec4 light; varying vec2 ball; uniform vec3 sun; uniform mat3 turn; uniform float time; ${CLOUD}
+  // How bright a thread of light between two points is, for a line of sight from o along d.
+  float thread(vec3 o, vec3 d, vec3 a, vec3 b, float thin) {
+    vec3 e = b - a, w = o - a;
+    float ee = dot(e, e), de = dot(d, e), k = clamp((dot(w, e) - dot(w, d) * de) / max(ee - de * de, 1e-4), 0.0, 1.0);
+    vec3 x = w - e * k; x -= d * dot(x, d);
+    return exp(-dot(x, x) * thin);
+  }
+  // A proton or neutron has no surface: three quarks, never at rest, held together by strings in a storm of light.
+  vec4 storm(vec3 o, vec3 d, float h, float seed) {
+    vec3 sum = vec3(0.0), hot = mix(light.rgb, vec3(1.0), 0.35);
+    float t = time * 0.9 + seed * 7.3, from = -dot(o, d) - h, piece = 2.0 * h / 9.0, dense = 0.0;
+    float start = hash(vec3(gl_FragCoord.xy, seed));
+    for (int i = 0; i < 9; i++) {
+      float along = from + piece * (float(i) + start);
+      if (along < 0.0) continue;
+      vec3 q = o + d * along;
+      float r = dot(q, q), a = t * 0.35 + 2.2 * sqrt(r);      // the middle turns ahead of the rest
+      q.xz = mat2(cos(a), -sin(a), sin(a), cos(a)) * q.xz;
+      vec3 x = q * 3.1 + seed * 5.7;
+      float bend = noise(x + vec3(0.0, t * 0.5, 0.0)), fine = noise(x * 2.3 + bend * 2.6 - vec3(t * 0.6, 0.0, 0.0));
+      float vein = pow(1.0 - abs(2.0 * fine - 1.0), 7.0), much = (1.0 - r) * (1.0 - r);
+      sum += (light.rgb * (0.08 + 0.55 * bend * bend) + hot * vein * 2.3) * much * piece;
+      dense += (0.8 + 1.5 * vein) * much * piece;
+    }
+    vec3 q[3];
+    for (int i = 0; i < 3; i++) {
+      float k = float(i) * 2.0944 + t * 0.8, w = float(i) * 1.7 + seed;
+      q[i] = vec3(cos(k), 0.75 * sin(t * 1.1 + w), sin(k)) * (0.36 + 0.12 * sin(t * 1.7 + w * 2.0));
+    }
+    vec3 knot = (q[0] + q[1] + q[2]) / 3.0;
+    for (int i = 0; i < 3; i++) {
+      vec3 x = o - q[i]; x -= d * dot(x, d);
+      float b = dot(x, x);
+      vec3 tint = i == 0 ? vec3(1.0, 0.45, 0.40) : i == 1 ? vec3(0.50, 1.0, 0.60) : vec3(0.50, 0.65, 1.0);      // red, green and blue: always white together
+      sum += mix(tint, light.rgb, 0.3) * (0.9 * exp(-b * 60.0) + 0.25 * exp(-b * 14.0)) + 1.6 * exp(-b * 900.0);
+      sum += hot * thread(o, d, knot, q[i], 420.0) * (0.45 + 0.35 * sin(t * 9.0 + float(i) * 2.0 + 14.0 * b));
+    }
+    return vec4(sum, 1.0 - exp(-dense * 3.0));
+  }
+  void main() {
+    vec3 d = normalize(way), miss = d * dot(d, centre) - centre;
+    float b = dot(miss, miss);
+    if (b >= 1.0) discard;
+    float h = sqrt(1.0 - b);
+    if (ball.y < 0.5) {
+      vec3 n = miss - d * h;
+      float a = 1.0 - exp(-2.6 * h * h);
+      vec3 c = light.rgb * (0.30 + 0.55 * h * h + 0.45 * max(0.0, dot(n, sun))) + 0.7 * exp(-b * 90.0) * light.rgb + 0.25 * exp(-b * 700.0);
+      gl_FragColor = vec4(sqrt(1.0 - exp(-c * 1.5)), 1.0) * a * light.a;
+    } else if (ball.y < 1.5) {
+      vec4 c = storm(-centre * turn, d * turn, h, floor((ball.y - 1.0) * 64.0 + 0.5));
+      float soft = smoothstep(0.0, 0.55, h);
+      c.rgb = sqrt(1.0 - exp(-c.rgb * 1.5));
+      // Whatever shines hides what is behind it, or a whole nucleus would be nothing but white.
+      gl_FragColor = vec4(c.rgb, max(c.a, max(c.r, max(c.g, c.b)))) * soft * light.a;
+    } else {
+      float r = sqrt(b);
+      vec3 c = light.rgb * (exp(-r * 9.0) * 1.3 + 0.9 * exp(-b * 220.0)) * (1.0 - r);
+      gl_FragColor = vec4(sqrt(1.0 - exp(-c * 1.5)) * smoothstep(1.0, 0.6, r), 0.0) * light.a;
+    }
+  }`;
+const CLOUD_VS = `
+  attribute vec3 at; attribute vec4 glow;
+  uniform mat3 turn; uniform vec2 half_; uniform vec3 middle; uniform float focal, fade, scale, time, dot_;
+  varying vec3 light;
+  void main() {
+    vec3 p = turn * at * scale + middle;
+    gl_Position = vec4(p.xy * vec2(1.0, -1.0) * focal / half_, 0.0, p.z);
+    float near = p.z / scale, blink = fract(time * (0.25 + 0.3 * fract(glow.a * 91.7)) + fract(dot(at, vec3(127.1, 311.7, 74.7))));
+    gl_PointSize = dot_ * clamp(5.0 / max(near, 0.1), 2.2, 11.0);
+    light = glow.rgb * glow.a * fade * smoothstep(0.0, 0.12, near) * (0.35 + 1.5 * exp(-blink * 5.0));     // here now, and then somewhere else
+  }`;
+const CLOUD_FS = `
+  precision highp float;
+  varying vec3 light;
+  void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float fall = max(0.0, 1.0 - dot(c, c));
+    gl_FragColor = vec4(1.0 - exp(-light * fall * fall * 2.0), 1.0);
+  }`;
+
+const MAX_BALLS = 6000, balls = new Float32Array(66 * MAX_BALLS);
+let grainView, mistView, ballView, cloudView, ballBuffer, electronBuffer;
+function prepareInside() {
+  grainView = program(FULL_VS, GRAIN_FS);
+  mistView = program(FULL_VS, MIST_FS);
+  ballView = program(BALL_VS, BALL_FS);
+  cloudView = program(CLOUD_VS, CLOUD_FS);
+  ballBuffer = gl.createBuffer();
+  electronBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, electronBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, electronDots(), gl.STATIC_DRAW);
+}
+
+let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, depthView, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
@@ -1380,6 +2098,8 @@ function prepare() {
   skyShell = program(FULL_VS, SHELL_FS);
   gasView = program(FULL_VS, GAS_FS);
   groundView = program(GROUND_VS, GROUND_FS);
+  depthView = program(GROUND_VS, 'void main() { gl_FragColor = vec4(1.0); }');
+  prepareInside();
   grid = gl.createBuffer();
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint16Array.from({ length: 6 * (ROW - 1) ** 2 }, (_, i) => {
@@ -1558,7 +2278,7 @@ function sharpen(to) {
 }
 // Every so often, see how fast a landscape is drawn. If fewer pixels do not help, bring them back.
 function keepPace(seconds) {
-  if (!ground && !(anchor && anchor.look.kind === GIANT && anchor.ratio < 1.3)) {
+  if (!inner && !ground && !(anchor && anchor.look.kind === GIANT && anchor.ratio < 2.2)) {
     if (sharp < 1) sharpen(1);
     return void (pace = { frames: 0, time: 0 });
   }
@@ -1578,19 +2298,30 @@ const resting = () => performance.now() - touched > REST_AFTER * 1000;
 // turned, at half that rate otherwise, and not at all once the page is resting.
 function frame(now) {
   const busy = drag || spinning() || moving() || hole;
-  if (now - last < 1000 / (busy || nearby.length ? 60 : 30) - 3) return void requestAnimationFrame(frame);
+  if (now - last < 1000 / (busy || inner || nearby.length ? 60 : 30) - 3) return void requestAnimationFrame(frame);
   const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
   keepPace((now - last) / 1000);
   last = now;
   turn(dt);
-  fly(dt);
-  follow(dt);
+  if (inner) {
+    dive(dt);
+    if (flying && !homing) levelOut(dt);
+  } else {
+    fly(dt);
+    follow(dt);
+  }
+  if (ghost && (ghost.left -= dt * 2) <= 0) ghost = null;
   if (dt) tapped.clear();
   if (!still.matches) rain(dt);
-  explore();
-  tend(dt);
+  if (!inner) {
+    explore();
+    tend(dt);
+  }
   if (ground && ground.growing) settling = true;
-  if (!still.matches || dirty) draw();
+  if (!still.matches || dirty) {
+    if (!buried()) draw();
+    if (inner || ghost) drawInside(inner || ghost, inner ? 1 : ghost.left);
+  }
   dirty = false;
   awake = still.matches ? !!(drag || spinning() || moving()) : !(resting() && !busy && !falling.length && !fresh.length);
   if (awake) requestAnimationFrame(frame);
@@ -1624,6 +2355,7 @@ const unsee = (m, p) => [0, 3, 6].map(i => m[i] * p[0] + m[i + 1] * p[1] + m[i +
 
 // Open a black hole at this point of the screen, and send every dot towards it.
 function collapse(x, y) {
+  if (inner) return;
   if (still.matches) return restart();
   if (hole) return;
   // As far away as the word, or a little way ahead if the word is not in front.
@@ -1709,6 +2441,8 @@ addEventListener('keydown', e => {
   if (e.key === 'Shift') return void held.add(e.code);
   if (e.target !== document.body) return;
   if (FLY.includes(e.code) || ARROWS.includes(e.code)) {
+    e.preventDefault();
+    if (e.repeat && !held.has(e.code)) return;      // still down from before, on the way back to the word
     if (FLY.includes(e.code)) takeOff();
     stay();
     held.add(e.code);
