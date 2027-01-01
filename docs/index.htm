@@ -10,11 +10,24 @@
   html, body { height: 100%; margin: 0; overflow: hidden; background: #020308; }
   h1 { height: 100%; margin: 0; display: grid; place-items: center; }
   h1 svg { width: 84vw; fill: #ffe3b8; }
-  canvas { display: none; }
+  body > canvas { display: none; }
   /* Without WebGL or scripts, the plain name above is shown instead. */
-  .live canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: pinch-zoom; }
-  .live canvas.dragging { cursor: grabbing; }
-  .live h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .live > body > canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: pinch-zoom; animation: appear 1.5s; }
+  .live > body > canvas.dragging { cursor: grabbing; }
+  :is(.loading, .live) h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  /* While loading, the first stars of the word gather in the rain. Only opacity and transform are animated:
+     browsers can keep that up by themselves while the page is busy with its shaders. */
+  #loader, #loader * { position: absolute; pointer-events: none; }
+  #loader { inset: 0; overflow: hidden; animation: appear 0.6s; }
+  :root:not(.loading, .live) #loader { display: none; }
+  #loader .rain { left: 0; top: 0; width: 100%; height: 100%; animation: fall linear infinite; will-change: transform; }
+  #loader .dusk { inset: 0; background: linear-gradient(#02030800 35%, #020308d0 68%); }
+  #loader .stars { inset: 0; animation: appear 1.6s both; will-change: opacity; }
+  #loader .stars canvas { animation: twinkle ease-in-out infinite alternate; will-change: opacity; }
+  @keyframes appear { from { opacity: 0; } }
+  @keyframes twinkle { from { opacity: 1; } to { opacity: 0.45; } }
+  @keyframes fall { from { transform: translateY(-100%); } to { transform: translateY(100%); } }
+  @media (prefers-reduced-motion: reduce) { #loader, #loader * { animation: none !important; } }
   a { position: fixed; right: calc(8px + env(safe-area-inset-right)); bottom: calc(6px + env(safe-area-inset-bottom));
       padding: 12px; font: 14px system-ui, sans-serif; color: #7f8aa0; text-decoration: none; transition: color 0.2s; }
   a:hover, a:focus-visible { color: #fff; }
@@ -26,6 +39,11 @@
   }
   @keyframes hint { 0%, 100% { opacity: 0; visibility: visible; } 12%, 85% { opacity: 1; visibility: visible; } }
 </style>
+<script>
+  // Hide the plain name while the page loads, unless something goes wrong.
+  document.documentElement.className = 'loading';
+  onerror = onunhandledrejection = () => document.documentElement.classList.remove('loading');
+</script>
 </head>
 <body>
 <!-- Letter shapes: Righteous by Astigmatic, SIL Open Font License -->
@@ -89,6 +107,8 @@ let nearby = [], horizon = 0, clock = 0;      // the stars that show their plane
 const held = new Set(), tapped = new Set();   // keys that are down, and keys not yet acted upon
 let drag = null, owed = 0, last = 0, dirty = true;
 let awake = false, touched = 0;
+let stored = 0;                        // how many settled dots the graphics card already has
+let ready = false, loader = null;      // whether the shaders are there; and what is shown until then
 let sharp = 1, pace = { frames: 0, time: 0 };   // fewer pixels when a landscape is too much for the graphics card
 
 function setup() {
@@ -126,6 +146,7 @@ function setup() {
 
   falling = []; hole = null;
   restart();
+  if (!ready) preview();
 }
 
 function restart() {
@@ -189,6 +210,115 @@ function rain(dt) {
   fresh = fresh.filter(d => (d.age += dt) < 1.5);
 }
 
+// ---- Until the shaders are ready: the first stars of the word, drawn without the graphics card's help. ----
+// The scene goes on with the same stars in the same places, so nothing jumps when it takes over.
+
+const EARLY = 2400, LAYERS = 6;        // how many stars gather while loading, and in how many goes
+
+function preview() {
+  if (!still.matches) for (let i = 0; i < 60000 && settled.length < EARLY; i++) {
+    const p = around();
+    if (inside(p)) settle(p);
+  }
+  fresh = [];
+  const turning = view(), range = Math.abs(turning[2]) * word.w + Math.abs(turning[5]) * word.h + Math.abs(turning[8]) * word.d;
+  const sheet = (name, left, top, width, height, scale) => {
+    const c = document.createElement('canvas'), o = c.getContext('2d');
+    c.className = name;
+    c.width = Math.ceil(width * scale);
+    c.height = Math.ceil(height * scale);
+    Object.assign(c.style, { left: left + 'px', top: top + 'px', width: c.width / scale + 'px', height: c.height / scale + 'px' });
+    o.scale(scale, scale);
+    o.translate(-left, -top);
+    o.globalCompositeOperation = 'lighter';
+    return [c, o];
+  };
+  // The same light as in the shader for points.
+  const dot = (o, x, y, w, color, light, scale) => {
+    const spread = Math.max(0.6, radius * 0.5) / Math.max(w, 0.35), r = spread * Math.pow(200 * light + 1, 0.2) + 0.5 / scale;
+    const shade = o.createRadialGradient(x, y, 0, x, y, r);
+    for (const t of [0, 0.15, 0.3, 0.45, 0.6, 0.8, 1]) {
+      const fall = t === 1 ? 0 : Math.pow(1 + (t * r / spread) ** 2, -2.5) * 1.6 * light;
+      const c = color.slice(0, 3).map(v => 1 - Math.exp(-v * fall)), most = Math.max(...c, 1e-4);
+      shade.addColorStop(t, `rgba(${c.map(v => Math.round(255 * v / most))},${most.toFixed(4)})`);
+    }
+    o.fillStyle = shade;
+    o.fillRect(x - r, y - r, 2 * r, 2 * r);
+  };
+  const project = (x, y, z) => {
+    const q = see(turning, [x, y, z]), w = (q[2] + focal) / focal;
+    return [q[0] / w + W / 2, q[1] / w + H / 2, w, q[2]];
+  };
+
+  const old = loader;
+  loader = document.createElement('div');
+  loader.id = 'loader';
+  loader.ariaHidden = 'true';
+  if (!still.matches) for (let i = 0; i < 4; i++) {    // two sheets at each of two speeds, one following the other
+    const [c, o] = sheet('rain', 0, 0, W, H, 1), time = i < 2 ? 2 : 1.6;
+    for (let n = 0; n < 500; n++) {
+      const p = Math.random() < AIMED ? around() : anywhere(), [x, , w] = project(p.x, 0, p.z);
+      dot(o, x, Math.random() * H, w, STARLIGHT[0], RAIN_LIGHT * 2.5, 1);
+    }
+    c.style.animationDuration = time + 's';
+    c.style.animationDelay = -time * (i % 2) / 2 + 's';
+    loader.append(c);
+  }
+  const dusk = document.createElement('div');          // most of the rain ends at the word
+  dusk.className = 'dusk';
+  loader.append(dusk);
+
+  const places = settled.map(d => project(d.x, d.y, d.z)), xs = places.map(p => p[0]), ys = places.map(p => p[1]);
+  const least = list => Math.floor(list.reduce((a, b) => Math.min(a, b), 1e9)) - 20;
+  const most = list => Math.ceil(list.reduce((a, b) => Math.max(a, b), -1e9)) + 20;
+  const left = least(xs), top = least(ys);
+  if (settled.length) for (let i = 0; i < LAYERS; i++) {
+    const [c, o] = sheet('', left, top, most(xs) - left, most(ys) - top, dpr), stars = document.createElement('div');
+    for (let n = i; n < settled.length; n += LAYERS) {
+      const [x, y, w, z] = places[n], near = Math.max(0, Math.min(1, 0.5 - z / range));
+      dot(o, x, y, w, settled[n].color, settled[n].light * (0.3 + 1.3 * near), dpr);
+    }
+    stars.className = 'stars';
+    stars.style.animationDelay = i * 0.7 + 's';
+    c.style.animationDuration = 1.1 + 0.37 * i + 's';
+    stars.append(c);
+    loader.append(stars);
+  }
+  if (old) old.replaceWith(loader);
+  else canvas.before(loader);
+}
+
+// Let the browser show what has changed. Pages in the background are not shown, but should load too.
+const pause = () => new Promise(done => {
+  requestAnimationFrame(() => setTimeout(done));
+  setTimeout(done, 100);
+});
+
+// The rotation that takes the word to what the viewer sees, column by column.
+const view = () => flying ? pose : angles(yaw, pitch);
+function angles(yaw, pitch) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  return [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
+}
+const see = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2]);
+
+function wake() {
+  touched = performance.now();
+  if (awake || !ready) return;
+  awake = true;
+  last = touched;
+  requestAnimationFrame(frame);
+}
+
+let resizing;
+addEventListener('resize', () => { clearTimeout(resizing); if (gl) resizing = setTimeout(setup, 150); });
+still.addEventListener('change', () => { if (gl) setup(); });
+
+// Start on that right away: the rest of the page, below, may take a while to arrive.
+if (gl) setup();
+else document.documentElement.classList.remove('loading');
+</script>
+<script>
 const down = (...codes) => codes.some(c => held.has(c) || tapped.has(c)) ? 1 : 0;
 const steer = () => [down('ArrowLeft') - down('ArrowRight'), down('ArrowDown') - down('ArrowUp')];
 const thrust = () => [down('KeyD') - down('KeyA'), down('KeyQ') - down('KeyE'), down('KeyW') - down('KeyS')];
@@ -2499,6 +2629,8 @@ function drawSystems(turning) {
   gl.blendFunc(gl.ONE, gl.ONE);
 }
 
+// Programs are only handed over here, so that browsers can compile several at once. See linked().
+const compiling = [];
 function program(vs, fs) {
   const p = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -2509,10 +2641,19 @@ function program(vs, fs) {
   }
   ['at', 'glow', 'coarse', 'extra'].forEach((name, i) => gl.bindAttribLocation(p, i, name));
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
-    throw new Error([gl.getProgramInfoLog(p), ...gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s))].join('\n'));
+  compiling.push(p);
   const at = {};
   return { p, u: name => at[name] ??= gl.getUniformLocation(p, name) };
+}
+
+// Wait for all programs. Asking for the result blocks the page until it is there, so where
+// the browser can tell, only ask once it is, and elsewhere let it breathe in between.
+async function linked(parallel) {
+  for (const p of compiling.splice(0)) {
+    do await pause(); while (parallel && !gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR));
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+      throw new Error([gl.getProgramInfoLog(p), ...(gl.getAttachedShaders(p) || []).map(s => gl.getShaderInfoLog(s))].join('\n'));
+  }
 }
 
 // ---- Inside: under the ground there are grains, in the grains molecules, in those atoms, and in an atom its nucleus. ----
@@ -3118,7 +3259,7 @@ const CLOUD_FS = `
   }`;
 
 // Eight trees, one unit high, made of leaves that each face away from the branch they are on.
-function growTrees() {
+function growTrees(view) {
   let luck = 20011;
   const random = (a = 0, b = 1) => a + (b - a) * (luck = luck * 48271 % 2147483647) / 2147483647;
   const ball = () => { const y = random(-1, 1), a = random(0, 2 * Math.PI), r = Math.sqrt(1 - y * y); return [r * Math.cos(a), y, r * Math.sin(a)]; };
@@ -3177,7 +3318,7 @@ function growTrees() {
   const kinds = [() => crown(0.55, 0.30, 0.34, 34, 0.105, 260, 0.015), () => crown(0.56, 0.24, 0.36, 34, 0.095, 260, 0.013), () => crown(0.53, 0.37, 0.33, 42, 0.11, 240, 0.017),
     () => crown(0.57, 0.39, 0.32, 46, 0.108, 250, 0.015), () => pine(0.25, 46, 0.45), () => pine(0.19, 52, 0.7), () => crown(0.79, 0.42, 0.14, 36, 0.09, 260, 0.014), palm];
 
-  const wide = 256 * 8, high = 256 * 4, view = program(SAPLING_VS, SAPLING_FS), frame = gl.createFramebuffer(), depth = gl.createRenderbuffer(), leaves = gl.createBuffer();
+  const wide = 256 * 8, high = 256 * 4, frame = gl.createFramebuffer(), depth = gl.createRenderbuffer(), leaves = gl.createBuffer();
   treePicture = gl.createTexture();
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, treePicture);
@@ -3233,11 +3374,13 @@ function prepareInside() {
 
 let crowd = null, treeView, treePicture;                     // crowd: draws one thing in many places, where the browser can
 let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, depthView, ridgeView, blockView, spreadView, beamView, small, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
-let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
 
-function prepare() {
+async function prepare() {
+  const parallel = gl.getExtension('KHR_parallel_shader_compile');
+  crowd = gl.getExtension('ANGLE_instanced_arrays');
+  if (!gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) crowd = null;       // trees look up how cloudy it is
   points = program(POINT_VS, POINT_FS);
   haze = program(HAZE_VS, HAZE_FS);
   skyView = program(FULL_VS, SKY_FS);
@@ -3249,6 +3392,9 @@ function prepare() {
   depthView = program(GROUND_VS, 'void main() { gl_FragColor = vec4(1.0); }');
   ridgeView = program(GROUND_VS, 'void main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }');
   [blockView, spreadView, beamView] = [BLOCK_FS, SPREAD_FS, BEAM_FS].map(fs => program(FULL_VS, fs));
+  const lumps = program(FULL_VS, LUMPS_FS), paint = program(FULL_VS, GALAXY_FS);
+  const sapling = crowd && program(SAPLING_VS, SAPLING_FS);
+  if (crowd) treeView = program(TREE_VS, TREE_FS);
   small = [0, 1, 2].map(() => {
     const picture = gl.createTexture(), frame = gl.createFramebuffer();
     gl.bindTexture(gl.TEXTURE_2D, picture);
@@ -3285,8 +3431,10 @@ function prepare() {
   gl.bindBuffer(gl.ARRAY_BUFFER, skyBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, stars, gl.STATIC_DRAW);
 
+  await linked(parallel);
+
   // The lumps that clouds are made of.
-  const lumps = program(FULL_VS, LUMPS_FS), brush = gl.createFramebuffer();
+  const brush = gl.createFramebuffer();
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 528, 528, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
@@ -3300,7 +3448,8 @@ function prepare() {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-  const SIZE = 512, paint = program(FULL_VS, GALAXY_FS);
+  await pause();
+  const SIZE = 512;
   gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
     [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
@@ -3321,9 +3470,7 @@ function prepare() {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   });
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  crowd = gl.getExtension('ANGLE_instanced_arrays');
-  if (!gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) crowd = null;       // trees look up how cloudy it is
-  if (crowd) { treeView = program(TREE_VS, TREE_FS); growTrees(); }
+  if (crowd) { await pause(); growTrees(sapling); }
   gl.blendFunc(gl.ONE, gl.ONE);
 }
 
@@ -3503,20 +3650,6 @@ function frame(now) {
   if (awake) requestAnimationFrame(frame);
 }
 
-function wake() {
-  touched = performance.now();
-  if (awake) return;
-  awake = true;
-  last = touched;
-  requestAnimationFrame(frame);
-}
-
-// The rotation that takes the word to what the viewer sees, column by column.
-const view = () => flying ? pose : angles(yaw, pitch);
-function angles(yaw, pitch) {
-  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  return [cy, sy * sp, -sy * cp, 0, cp, sp, sy, -cy * sp, cy * cp];
-}
 function rotation([x, y, z], angle) {
   const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
   return [t * x * x + c, t * x * y + s * z, t * x * z - s * y, t * x * y - s * z, t * y * y + c, t * y * z + s * x,
@@ -3526,7 +3659,6 @@ const times = (a, b) => [...see(a, b.slice(0, 3)), ...see(a, b.slice(3, 6)), ...
 const turnedBack = m => [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
 const centred = m => flying ? see(m, eye).map(v => -v) : [0, 0, focal];
 const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const see = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2]);
 const unsee = (m, p) => [0, 3, 6].map(i => m[i] * p[0] + m[i + 1] * p[1] + m[i + 2] * p[2]);
 
 // Open a black hole at this point of the screen, and send every dot towards it.
@@ -3621,7 +3753,7 @@ const ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
 addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return held.clear();
   if (e.key === 'Shift') return void held.add(e.code);
-  if (e.target !== document.body) return;
+  if (e.target !== document.body || !ready) return;
   if (FLY.includes(e.code) || ARROWS.includes(e.code)) {
     e.preventDefault();
     if (e.repeat && !held.has(e.code)) return;      // still down from before, on the way back to the word
@@ -3637,16 +3769,15 @@ addEventListener('keydown', e => {
 });
 addEventListener('keyup', e => held.delete(e.code));
 addEventListener('blur', () => held.clear());
-let resizing;
-addEventListener('resize', () => { clearTimeout(resizing); if (gl) resizing = setTimeout(setup, 150); });
-still.addEventListener('change', () => { if (gl) setup(); });
-
 if (gl) {
   canvas.addEventListener('webglcontextlost', e => e.preventDefault());
   canvas.addEventListener('webglcontextrestored', () => location.reload());
-  prepare();
-  document.documentElement.classList.add('live');
-  setup();
+  prepare().then(() => {
+    ready = true;
+    document.documentElement.className = 'live';
+    wake();
+    setTimeout(() => loader.remove(), 2000);           // by then, the scene has faded in over it
+  });
   addEventListener('pointermove', wake, { passive: true });
   // Name the keys as they are printed on this keyboard, where the browser can tell.
   navigator.keyboard?.getLayoutMap?.().then(keys => {
