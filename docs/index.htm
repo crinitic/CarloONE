@@ -938,7 +938,8 @@ const closeUp = (look, turning, sun, light, fade) => ({ p, u }) => {
   gl.uniform3fv(u('light'), light);
   gl.uniform4fv(u('air'), look.air);
   gl.uniform2fv(u('ring'), look.ring);
-  for (const [name, x] of Object.entries({ focal, fade, pixel: 1 / (focal * dpr), kind: look.kind, seed: look.seed, time: clock % 1000 })) gl.uniform1f(u(name), x);
+  for (const [name, x] of Object.entries({ focal, fade, pixel: 1 / (focal * dpr), kind: look.kind, seed: look.seed, time: clock % CLOCK })) gl.uniform1f(u(name), x);
+  gl.uniform3fv(u('blows'), windy());
   ['low', 'high', 'accent'].forEach((name, i) => gl.uniform3fv(u(name), look.colors[i]));
   return u;
 };
@@ -1521,10 +1522,17 @@ const LUMP = `
     p.xy += 1.5;
     return mix(texture2D(lumps, (vec2(mod(i, 8.0), floor(i / 8.0)) * 66.0 + p.xy) / 528.0), texture2D(lumps, (vec2(mod(j, 8.0), floor(j / 8.0)) * 66.0 + p.xy) / 528.0), p.z - i);
   }`;
+// The wind carries all clouds around the planet, and the noise they are made of moves too, each layer its own way. So they
+// grow, merge, fray and vanish. Lumps repeat after 1 and noise after 289, so nothing jumps when the clock starts over.
+const CLOCK = 50000;                   // seconds. Every speed of lumps has to be a whole number of turns in that time.
+const windy = () => [Math.cos(clock * 0.000015 % (2 * Math.PI)), Math.sin(clock * 0.000015 % (2 * Math.PI)), clock * 0.001 % 289];
 const WEATHER = `
+  uniform vec3 blows;                                  // how far the clouds have turned, and how far the weather has changed
+  vec3 blown(vec3 p) { return vec3(p.x * blows.x - p.z * blows.y, p.y, p.x * blows.y + p.z * blows.x); }
   const float FLOOR = 1.0009, ROOF = ${SHELL}, TALL = ROOF - FLOOR;      // the lowest and highest that clouds are
   // The weather at large: how cloudy it is, how stormy, and how many veils there are.
   vec3 climate(vec3 q, float seed) {
+    q = blown(q);
     for (int i = 0; i < 4; i++) {                      // cyclones wind it up, the other way round in the south
       float k = float(i), a = seed * 1.7 + k * 2.1, side = i == 0 || i == 2 ? 1.0 : -1.0, y = side * (0.40 + 0.12 * k), w = sqrt(1.0 - y * y);
       vec3 c = vec3(cos(a) * w, y, sin(a) * w), e = q - c;
@@ -1534,19 +1542,20 @@ const WEATHER = `
         q = q * cos(a) + cross(c, q) * sin(a) + c * dot(c, q) * (1.0 - cos(a));
       }
     }
-    vec3 p = q * vec3(1.9, 3.1, 1.9) + seed + 17.0, bend = vec3(noise(p * 1.4 + 3.0), noise(p * 1.4 + 41.0), noise(p * 1.4 + 83.0)) - 0.5;
+    vec3 p = q * vec3(1.9, 3.1, 1.9) + seed + 17.0, bend = vec3(noise(p * 1.4 + 3.0 + blows.z), noise(p * 1.4 + 41.0 + blows.z), noise(p * 1.4 + 83.0 + blows.z)) - 0.5;
     p += 1.5 * bend;
-    float north = abs(q.y + 0.10 * bend.x), wide = noise(p) * 0.6 + noise(p * 2.3 + 9.0) * 0.4;
-    float front = 1.0 - abs(2.0 * noise(p * vec3(0.8, 1.3, 0.8) + 60.0) - 1.0);        // long and narrow, where cold air meets warm
+    float north = abs(q.y + 0.10 * bend.x), wide = noise(p + blows.z) * 0.6 + noise(p * 2.3 + 9.0 - blows.z) * 0.4;
+    float front = 1.0 - abs(2.0 * noise(p * vec3(0.8, 1.3, 0.8) + 60.0 + blows.z) - 1.0);        // long and narrow, where cold air meets warm
     float belt = 0.13 * exp(-north * north * 60.0) - 0.15 * exp(-(north - 0.38) * (north - 0.38) * 45.0) + 0.07 * smoothstep(0.5, 0.75, north);
-    return vec3((wide - 0.53) * 0.95 + belt + 0.20 * smoothstep(0.55, 1.0, front) * smoothstep(0.25, 0.5, north), noise(p * 1.7 + 60.0) + belt, noise(p * 1.2 + 130.0));
+    return vec3((wide - 0.53) * 0.95 + belt + 0.20 * smoothstep(0.55, 1.0, front) * smoothstep(0.25, 0.5, north), noise(p * 1.7 + 60.0 - blows.z) + belt, noise(p * 1.2 + 130.0 + blows.z));
   }
   float seen(float small) { return smoothstep(0.55, 0.12, small); }
   // How deep inside a cloud a place is, below zero outside. px: the size of a pixel. rest: how much of it is too small to see.
   float rest;
   float bulk(vec3 p, vec3 m, float px) {
+    p = blown(p);
     vec3 own = seed * vec3(1.0, 0.37, 0.73);            // no two planets have the same clouds
-    vec4 a = lump(p * 5.0 + own), b = lump(BENT * p * 29.0 + own.yzx);
+    vec4 a = lump(p * 5.0 + own + time * vec3(0.00006, 0.0001, 0.0)), b = lump(BENT * p * 29.0 + own.yzx + time * vec3(0.0, 0.0003, -0.0003));
     float v = m.x + 0.60 * (a.r - 0.5) + 0.20 * (a.a - 0.67) * seen(px * 80.0);
     vec4 some = vec4(seen(px * 116.0), seen(px * 116.0), seen(px * 232.0), seen(px * 464.0));
     float loose = mix(1.35, 0.8, smoothstep(-0.15, 0.20, v));     // scattered puffs where there is no blanket
@@ -1555,10 +1564,10 @@ const WEATHER = `
     vec3 fine = vec3(seen(px * 680.0), seen(px * 1360.0), seen(px * 2720.0));
     rest += 0.0025 * dot(1.0 - fine, vec3(0.45, 0.25, 0.12));
     if (v < -0.30 || fine.x <= 0.0) return v;
-    v += loose * dot(lump(BENT * (BENT * p) * 170.0 + own.zxy).gba - 0.67, vec3(0.17, 0.12, 0.085) * fine);
+    v += loose * dot(lump(BENT * (BENT * p) * 170.0 + own.zxy + time * vec3(0.0006, -0.0006, 0.0)).gba - 0.67, vec3(0.17, 0.12, 0.085) * fine);
     fine = vec3(seen(px * 4400.0), seen(px * 8800.0), seen(px * 17600.0));
     if (v < -0.12 || fine.x <= 0.0) return v;
-    return v + dot(lump(p.yzx * 1100.0 + own).gba - 0.67, vec3(0.070, 0.050, 0.036) * fine);
+    return v + dot(lump(p.yzx * 1100.0 + own + time * vec3(-0.001, 0.0, 0.0016)).gba - 0.67, vec3(0.070, 0.050, 0.036) * fine);
   }
   // Clouds are flat below, and get narrower towards the top. Only storms reach all the way up. z: from 0 at the floor to 1 at the roof.
   float thick(vec3 p, vec3 m, float px, float z) {
@@ -1577,7 +1586,8 @@ const WEATHER = `
   float veils(vec3 q, vec3 m, float px) {
     float some = smoothstep(0.50, 0.74, m.z + 0.25 * m.x);
     if (some <= 0.0) return 0.0;
-    vec3 from = q * 0.9 + seed * vec3(0.73, 1.0, 0.37), bend = vec3(lump(from).r, lump(from + 0.37).r, lump(from + 0.71).r) - 0.5, p = q + 0.22 * bend;
+    q = blown(blown(q));                               // higher up there is more wind
+    vec3 from = q * 0.9 + seed * vec3(0.73, 1.0, 0.37), bend = vec3(lump(from + time * 0.00006).r, lump(from + 0.37 - time * 0.00006).r, lump(from + 0.71 + time * 0.00006).r) - 0.5, p = q + 0.22 * bend;
     p.y *= 2.6;
     vec4 a = lump(p * 1.9 + seed), b = lump(p.zyx * 8.3 + 0.2 * a.r + seed);
     float sum = 0.36 * a.r + 0.25 * b.r, more = seen(px * 900.0);
@@ -1795,7 +1805,7 @@ const GLINT = `
 const BODY_FS = `
   precision highp float;
   varying vec2 ray; uniform vec3 ball; uniform mat3 frame;
-  uniform float grain, kind, fade; ${SOLID} ${LUMP} ${BANDS} ${RINGS} const bool whole = true; ${LAND} ${AIR} ${WEATHER} ${GLINT}
+  uniform float grain, kind, fade, time; ${SOLID} ${LUMP} ${BANDS} ${RINGS} const bool whole = true; ${LAND} ${AIR} ${WEATHER} ${GLINT}
   void main() {
     vec3 d = normalize(vec3(ray, 1.0));
     float t = dot(d, ball);
@@ -1896,7 +1906,7 @@ const BODY_FS = `
 // The sky seen from below, or the rim of air and the clouds seen from above.
 const SHELL_FS = `
   precision highp float;
-  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform float focal, fade, seed, part, kind, lowest, pixel; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform float focal, fade, seed, part, kind, lowest, pixel, time; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
   void main() {
     vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn, warm = mix(vec3(1.0), light, 0.5);
     float b = dot(viewer, d), high = length(viewer), hit = b * b - high * high + lowest * lowest;   // lowest: below all the land, so the sky meets it
@@ -1927,7 +1937,7 @@ const SHELL_FS = `
 // red is a share of that. Blue: where there are mountains, which are drawn on top.
 const BLOCK_FS = `
   precision highp float;
-  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform float focal, seed, kind, pixel, edge; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform float focal, seed, kind, pixel, edge, time; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
   void main() {
     vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
     float b = dot(viewer, d), open = 1.0, counts = smoothstep(0.0, 0.02, b / length(viewer) - edge) * smoothstep(0.6, 0.8, dot(d, sun));
@@ -2446,6 +2456,7 @@ function drawSystems(turning) {
     one('focal', focal);
     one('fade', fade);
     three('light', d.color.slice(0, 3));
+    three('blows', windy());
     const paint = (look, r, c, spot, pixel, size, toSun) => {
       three('spot', spot);
       three('ball', c.map(x => x / size));
@@ -2454,7 +2465,7 @@ function drawSystems(turning) {
       gl.uniformMatrix3fv(bodyView.u('frame'), false, axes(look).flatMap(a => see(turning, a)));
       gl.uniform2fv(bodyView.u('ring'), look.ring);
       gl.uniform4fv(bodyView.u('air'), look.air);
-      one('time', clock % 1000);
+      one('time', clock % CLOCK);
       one('grain', pixel / size);
       one('kind', look.kind);
       one('seed', look.seed);
