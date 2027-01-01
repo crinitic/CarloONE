@@ -561,7 +561,9 @@ const SPLIT = 2.5;                     // split a patch when it is closer than t
 const PATCH_FLOATS = 13;
 // Turns each finer layer of noise a little further, so that their grids don't line up and show.
 const TWIST = rotation([0.48, 0.6, 0.64], 1.1), [T0, T1, T2, T3, T4, T5, T6, T7, T8] = TWIST;
-const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 42000000];   // how fine the noise in the colours of the ground is
+const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 20000000, 42000000, 90000000, 200000000];   // how fine the noise in the colours of the ground is
+const RIPPLES = 60000000;              // how close the ripples in sand and snow are
+const WIND = [0.48, 0.60, 0.64];       // which way the ripples run
 const DEEP = 0.98;                     // how far into a gas planet the viewer can sink
 const solid = look => look.kind === ROCK || look.kind === OCEAN || look.kind === LAVA;
 
@@ -868,6 +870,7 @@ function drawGround(turning, sun, light, fade) {
       if (i) turned = see(TWIST, turned);
       return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
     }));
+    gl.uniform1f(u('comb'), dot3(p.middle, WIND) * RIPPLES % (2 * Math.PI));
   };
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
   for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
@@ -1921,11 +1924,11 @@ const GROUND_VS = `
 const GROUND_FS = `
   precision highp float;
   varying vec3 way, q, slope, near; varying vec3 data;
-  uniform vec3 low, high, accent, base[9]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
+  uniform vec3 low, high, accent, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
-  vec3 turned[9];
+  vec3 turned[${GRAINS.length}];
   float grain(vec3 from, float often, vec3 near) { return speckle(from + near * often, often, px); }
   // The same noise, and in xyz how fast it rises in each direction.
   vec4 rising(vec3 p) {
@@ -1940,7 +1943,8 @@ const GROUND_FS = `
   // Layers of grain, from the finest to the coarsest: how light or dark they make the ground, and how they tilt it.
   // Each is as steep as a layer of hills, so the ground is as rough below the size of its triangles as above it. What
   // the triangles can show is left to them. They never get smaller than 0.0000001, however close the viewer is.
-  float rough, askew;                                  // askew: the size of a pixel on ground seen at a slant
+  float rough, grit, patchy, askew;                    // grit: the finest of it, crisp at one's feet; patchy: where the ripples are
+  // askew: the size of a pixel on ground seen at a slant
   vec3 tilt;
   void layer(vec3 from, float often, vec3 near, float much) {
     tilt = tilt * mat3(${TWIST.map(v => v.toFixed(9))});    // from the grid of the finer layer to that of this one
@@ -1948,7 +1952,9 @@ const GROUND_FS = `
     if (seen <= 0.0) return;
     vec3 p = from + near * often;
     vec4 n = rising(p + 0.2 * sin(p.yzx * 1.695797));  // bent like speckle(), which also bends the slope
-    rough += much * (n.w - 0.5) * seen;
+    if (often == 430000.0) patchy = n.w;
+    if (often > 5000000.0) grit += much * (smoothstep(0.15, 0.85, n.w) - 0.5) * seen;
+    else rough += much * (n.w - 0.5) * seen;
     tilt += (n.xyz + (n.xyz * 0.3391594 * cos(p.yzx * 1.695797)).zxy) * smoothstep(0.45, 0.05, askew * often) * smoothstep(0.006, 0.04, max(askew, 0.000000004) * often);
   }
   void main() {
@@ -1966,12 +1972,15 @@ const GROUND_FS = `
     turned[0] = near;
     mat3 twist = mat3(${TWIST.map(v => v.toFixed(9))});
     turned[1] = twist * turned[0]; turned[2] = twist * turned[1]; turned[3] = twist * turned[2];
-    if (px < 0.000004) { turned[4] = twist * turned[3]; turned[5] = twist * turned[4]; turned[6] = twist * turned[5]; turned[7] = twist * turned[6]; turned[8] = twist * turned[7]; }
-    else turned[4] = turned[5] = turned[6] = turned[7] = turned[8] = near;    // too far away for these to show
-    float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), uneven = 0.0;
-    rough = 0.0; tilt = vec3(0.0); askew = away * pixel / sqrt(max(-dot(d, up), 0.08));
+    if (px < 0.000004) { turned[4] = twist * turned[3]; turned[5] = twist * turned[4]; turned[6] = twist * turned[5]; turned[7] = twist * turned[6]; turned[8] = twist * turned[7]; turned[9] = twist * turned[8]; turned[10] = twist * turned[9]; turned[11] = twist * turned[10]; }
+    else turned[4] = turned[5] = turned[6] = turned[7] = turned[8] = turned[9] = turned[10] = turned[11] = near;    // too far away for these to show
+    float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), uneven = 0.0, sandy = 0.0, ice = kind > 1.5 && kind < 2.5 ? ice_(up, g) : 0.0;
+    rough = grit = patchy = 0.0; tilt = vec3(0.0); askew = away * pixel / sqrt(max(-dot(d, up), 0.08));
     if (kind < 1.5 || kind > 2.5 || h > -0.0002) {     // not needed for deep water
-      ${GRAINS.map((often, i) => `layer(base[${i}], ${often}.0, turned[${i}], ${[0.2, 0.45, 0.7, 0.6, 0.6, 0.6, 0.5, 0.5, 0.4][i].toFixed(2)});`).reverse().join(' ')}
+      ${GRAINS.map((often, i) => `layer(base[${i}], ${often}.0, turned[${i}], ${[0.2, 0.45, 0.7, 0.6, 0.6, 0.6, 0.5, 0.6, 0.7, 0.8, 0.8, 0.6][i].toFixed(2)});`).reverse().join(' ')}
+      grit *= 0.75 / (1.0 + 1.3 * abs(grit));          // never all black
+      if (kind > 1.5 && kind < 2.5) grit *= 1.0 - 0.6 * max(ice, smoothstep(0.00001, 0.000005, h));      // sand and snow are more even
+      rough += grit;
     }
     float mirror = 0.0, blur = 0.0, sunny = dot(up, sun);
     if (kind < 1.5) {                                  // rock and ice
@@ -1979,12 +1988,12 @@ const GROUND_FS = `
       c = mix(c, low * 0.8 + 0.05, steep * 0.6) * (1.0 + 0.7 * rough);
       uneven = 0.16;
     } else if (kind < 2.5) {
-      float ice = ice_(up, g);
       // A less even waterline than the triangles of the ground would give.
       h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * 0.0000004 * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
         c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), damp_(up, seed, px), px);
         uneven = mix(0.07, 0.13, steep) * (1.0 - 0.4 * ice);
+        sandy = max(smoothstep(0.00001, 0.000005, h), 0.8 * ice) * (1.0 - steep);
       } else {
         n = up;
         mirror = 1.0 - ice;
@@ -2021,6 +2030,14 @@ const GROUND_FS = `
       }
     }
     if (uneven > 0.0) n = normalize(n - (tilt - up * dot(tilt, up)) * uneven);
+    float crisp = smoothstep(0.9, 0.25, askew * ${RIPPLES}.0);
+    if (sandy * crisp > 0.0) {                         // ripples, blown up by the wind: they bend, and come and go
+      vec3 wind_ = vec3(${WIND});
+      float bend = noise(base[6] + turned[6] * 2000000.0), x = comb + dot(near, wind_) * ${RIPPLES}.0 + 16.0 * bend + 5.0 * noise(base[7] + turned[7] * 9000000.0);
+      sandy *= crisp * smoothstep(0.95, 0.75, abs(dot(wind_, up))) * (0.25 + 0.75 * smoothstep(0.35, 0.6, patchy));
+      n = normalize(n - (wind_ - up * dot(wind_, up)) * (cos(x) + 0.35 * cos(2.0 * x + 0.9)) * 0.34 * sandy);
+      c *= 1.0 + 0.16 * sin(x) * sandy;
+    }
     float lean = 0.0;
     if (kind < 1.5 && px > 0.00001) {                  // craters too small for the triangles of the ground to show
       float step_ = max(px * 1.5, 0.0001);
