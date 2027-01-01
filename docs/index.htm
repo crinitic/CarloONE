@@ -873,7 +873,7 @@ function drawGround(turning, sun, light, fade) {
   for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
   const distance = p => Math.hypot(p.top[0] - view[0], p.top[1] - view[1], p.top[2] - view[2]) - p.size;
   const patches = ground.list.filter(inView).sort((a, b) => distance(a) - distance(b));
-  const drawAll = which => {
+  const drawAll = (which, patches) => {
     const u = start(which);
     gl.uniform2fv(u('range'), range);
     gl.uniform1f(u('level'), level(look));
@@ -886,10 +886,10 @@ function drawGround(turning, sun, light, fade) {
   };
   // First find out what is in front, so that nothing else is worked out, or shines through while the ground fades in.
   gl.colorMask(false, false, false, false);
-  drawAll(depthView);
+  drawAll(depthView, patches);
   gl.colorMask(true, true, true, true);
   gl.depthFunc(gl.LEQUAL);
-  drawAll(groundView);
+  drawAll(groundView, patches);
   gl.depthFunc(gl.LESS);
 
   gl.disableVertexAttribArray(2);
@@ -903,6 +903,71 @@ function drawGround(turning, sun, light, fade) {
   gl.depthRange(0, 1);
   gl.disable(gl.DEPTH_TEST);
   if (over && look.kind === OCEAN) sky(2);
+  drawBeams(look, see(turning, sun), dot3(sun, up), start, patches, view, drawAll, fade);
+}
+
+// Sunbeams, for as long as the sun is in sight or only just out of it, and the viewer not far above the clouds.
+function drawBeams(look, toSun, sunny, start, patches, view, drawAll, fade) {
+  if (!look.air[3] || toSun[2] < 0.1 || sunny < -0.1) return;
+  const centre = [toSun[0] / toSun[2] * focal / (W / 2), -toSun[1] / toSun[2] * focal / (H / 2)];
+  fade *= Math.min(1, look.air[3] * 2) * (1 - smooth(1, 1.5, Math.max(...centre.map(Math.abs)))) * (1 - smooth(SHELL, SHELL + 0.003, anchor.ratio));
+  if (fade < 0.01) return;
+  const w = Math.ceil(canvas.width / 4), h = Math.ceil(canvas.height / 4), edge = -Math.sqrt(2 * anchor.height), base = anchor.ratio - anchor.height;
+  const onto = i => {
+    const it = small[i];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, it.frame);
+    if (it.size === `${w} ${h}`) return;
+    it.size = `${w} ${h}`;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, it.picture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, it.picture, 0);
+    gl.activeTexture(gl.TEXTURE0);
+  };
+  const full = () => { attach(corners, 2); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+  const reading = (u, from) => [['from', from], ['blocks', 0]].forEach(([name, i], k) => {
+    gl.activeTexture(gl.TEXTURE1 + k);
+    gl.bindTexture(gl.TEXTURE_2D, small[i].picture);
+    gl.uniform1i(u(name), 1 + k);
+    gl.activeTexture(gl.TEXTURE0);
+  });
+
+  gl.disable(gl.BLEND);
+  gl.viewport(0, 0, w, h);
+  onto(0);
+  let u = start(blockView);
+  gl.uniform1f(u('pixel'), 4 / (focal * dpr));
+  gl.uniform1f(u('edge'), edge);
+  full();
+  // Only mountains that may rise above the horizon.
+  const ridges = patches.filter(p => {
+    const gap = Math.max(1e-7, Math.hypot(...p.top.map((x, i) => x - view[i])) - p.size * 0.75), rise = 1 + p.peak - base - anchor.height;
+    return (rise > 0 ? rise / gap - gap / 2 : -Math.sqrt(-2 * rise)) > edge;
+  });
+  if (ridges.length) {
+    gl.colorMask(true, false, true, false);
+    for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
+    drawAll(ridgeView, ridges);
+    for (let i = 2; i < 4; i++) gl.disableVertexAttribArray(i);
+    gl.colorMask(true, true, true, true);
+  }
+  for (const [i, piece] of [[1, 1 / 12], [2, 1 / 144]]) {
+    onto(i);
+    gl.useProgram(spreadView.p);
+    gl.uniform2fv(spreadView.u('centre'), centre);
+    gl.uniform2f(spreadView.u('half_'), W / 2, H / 2);
+    gl.uniform1f(spreadView.u('piece'), piece);
+    reading(spreadView.u, i - 1);
+    full();
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.enable(gl.BLEND);
+  u = start(beamView);
+  gl.uniform1f(u('fade'), fade);
+  gl.uniform1f(u('height'), anchor.height);
+  reading(u, 2);
+  full();
 }
 
 // ---- Drawing: every dot is a point of light, blurred the way a lens would. ----
@@ -1686,6 +1751,57 @@ const SHELL_FS = `
     }
     all.rgb += (hash(gl_FragCoord.xyx) - 0.5) / 255.0 * step(0.01, all.a);
     gl_FragColor = all * fade;
+  }`;
+// ---- Sunbeams: what stands in front of the sun leaves shadows in the air. ----
+// First a small picture of what does, then that blurred away from the sun, and then the air lighter or darker for it.
+
+// Red: how much of the sky is open. Green: how much it counts, which is only above the horizon and around the sun;
+// red is a share of that. Blue: where there are mountains, which are drawn on top.
+const BLOCK_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform float focal, seed, kind, pixel, edge; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn;
+    float b = dot(viewer, d), open = 1.0, counts = smoothstep(0.0, 0.02, b / length(viewer) - edge) * smoothstep(0.6, 0.8, dot(d, sun));
+    if (counts > 0.0 && kind > 1.5 && kind < 2.5) open -= clouds(viewer - d * b, d, b, sun, vec3(1.0), seed, pixel, hash(gl_FragCoord.xyx) - 0.5).a;
+    gl_FragColor = vec4(open * counts, counts, 0.0, 1.0);
+  }`;
+// Done twice, the second time between the steps of the first. Blue: how open the sky is around the sun on the whole,
+// or as near to it as can be seen.
+const SPREAD_FS = `
+  precision highp float;
+  varying vec2 uv; uniform sampler2D from, blocks; uniform vec2 centre, half_; uniform float piece;
+  void main() {
+    vec2 sum = vec2(0.0), all = vec2(0.0, 0.001);
+    for (int i = 0; i < 12; i++) {
+      vec2 at = mix(uv, centre, (float(i) + 0.5) * piece);
+      if (max(abs(at.x), abs(at.y)) < 1.0) sum += texture2D(from, at * 0.5 + 0.5).rg;
+    }
+    if (piece < 0.05) for (int i = 0; i < 32; i++) {
+      float a = float(i) * 2.39996;
+      vec2 at = clamp(centre, -0.75, 0.75) + vec2(cos(a), sin(a)) * sqrt(float(i) + 0.5) * 0.12 * vec2(half_.y / half_.x, 1.0);
+      if (max(abs(at.x), abs(at.y)) < 1.0) all += texture2D(blocks, at * 0.5 + 0.5).rg;
+    }
+    gl_FragColor = vec4(sum / 12.0, all.x / all.y, 1.0);
+  }`;
+const BEAM_FS = `
+  precision highp float;
+  varying vec2 uv; uniform mat3 turn; uniform vec2 half_; uniform vec3 viewer; uniform sampler2D from, blocks; uniform float focal, fade, height; ${NOISE} ${AIR}
+  void main() {
+    vec3 d = normalize(vec3(uv * vec2(1.0, -1.0) * half_ / focal, 1.0)) * turn, up = normalize(viewer);
+    vec4 s = texture2D(from, uv * 0.5 + 0.5);
+    float open = mix(s.b, min(s.r / max(s.g, 0.004), 1.0), smoothstep(0.0, 0.08, s.g)), climb = dot(d, up), toSun = max(dot(d, sun), 0.0);
+    // Stronger than they are, but without a dark spot where all the shadows meet.
+    open = clamp(s.b + (open - s.b) * 2.0 * (open < s.b ? smoothstep(1.0, 0.985, toSun) : 1.0), 0.0, 1.0);
+    // There is less air in front of mountains, and little in front of the ground nearby.
+    float much = (0.45 * pow(toSun, 4.0) + 0.55 * pow(toSun, 16.0)) * (1.0 - 0.5 * texture2D(blocks, uv * 0.5 + 0.5).b);
+    if (climb < 0.0) much *= 1.0 - exp(height / climb / 0.0015);
+    // Nothing changes where the sky is all open or all closed.
+    // Right around the sun it is bright already, and the beams show best a little farther away.
+    much *= 1.0 - 0.45 * smoothstep(0.93, 1.0, toSun);
+    vec3 c = sqrt(dusk(dot(up, sun)) * mix(vec3(1.0), light, 0.5) * mix(air.rgb, vec3(1.0), 0.75));
+    float bright = 0.90 * much * open * (1.0 - s.b), dark = 0.55 * much * (1.0 - open) * s.b;
+    gl_FragColor = vec4(c * bright + (hash(gl_FragCoord.xyx) - 0.5) / 255.0, 0.4 * bright + dark) * fade;
   }`;
 const PLACE = `
   uniform mat3 turn; uniform vec3 middle, offset; uniform vec2 half_, range; uniform float focal, reach;
@@ -2625,7 +2741,7 @@ function prepareInside() {
   gl.bufferData(gl.ARRAY_BUFFER, electronDots(), gl.STATIC_DRAW);
 }
 
-let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, depthView, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
+let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, depthView, ridgeView, blockView, spreadView, beamView, small, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
 const PUFF_EVERY = 16;
@@ -2640,6 +2756,16 @@ function prepare() {
   gasView = program(FULL_VS, GAS_FS);
   groundView = program(GROUND_VS, GROUND_FS);
   depthView = program(GROUND_VS, 'void main() { gl_FragColor = vec4(1.0); }');
+  ridgeView = program(GROUND_VS, 'void main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }');
+  [blockView, spreadView, beamView] = [BLOCK_FS, SPREAD_FS, BEAM_FS].map(fs => program(FULL_VS, fs));
+  small = [0, 1, 2].map(() => {
+    const picture = gl.createTexture(), frame = gl.createFramebuffer();
+    gl.bindTexture(gl.TEXTURE_2D, picture);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, k, v);
+    return { picture, frame, size: '' };
+  });
   prepareInside();
   grid = gl.createBuffer();
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
