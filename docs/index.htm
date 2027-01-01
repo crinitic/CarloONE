@@ -780,7 +780,7 @@ function buildPatch(look, side, depth, i, j) {
 
 // ---- Trees: a few are grown when the page opens, and painted from four heights. Those pictures make up the forests. ----
 
-const WOODS = 0.0009;                  // how far away trees are drawn one by one. Beyond, the ground is painted like their tops.
+const WOODS = 0.0011;                  // how far away trees are drawn one by one. Beyond, the ground is painted like their tops.
 const GROVE = 13;                      // the depth of the patches that hold the trees
 const TALL_ = 0.0000078;               // how high a tree is
 const ROOM = 0.62;                     // half the width of the picture of a tree
@@ -969,7 +969,7 @@ function drawGround(turning, sun, light, fade) {
       return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
     }));
     gl.uniform3fv(u('mesh'), p.middle.map(x => { x *= MESH; return x - 50 * Math.floor(x / 50); }));
-    gl.uniform3fv(u('tops_'), p.middle.map(x => { x *= CROWNS; return x - 50 * Math.floor(x / 50); }));
+    gl.uniform3fv(u('tops_'), [1, 3, 9].flatMap(wide => p.middle.map(x => { x *= CROWNS / wide; return x - 50 * Math.floor(x / 50); })));
     gl.uniform1f(u('comb'), dot3(p.middle, WIND) * RIPPLES % (2 * Math.PI));
   };
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
@@ -1382,7 +1382,7 @@ const LAND = `
     c = mix(c, mix(vec3(0.62, 0.53, 0.36), accent, 0.35), smoothstep(0.00001, 0.000005, h + rough * 0.000003) * (1.0 - 0.8 * smoothstep(0.00001, 0.0002, px)))
       * (1.0 - 0.35 * smoothstep(0.0000004, 0.00000005, h));       // a beach
     c = mix(c, LEAFY * high * (0.43 + 0.2 * rough), wood);
-    c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice) * (1.0 - 0.7 * wood));                                  // bare rock
+    c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice) * (1.0 - 0.95 * wood));                                  // bare rock
     c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(1.175 * line - blend, 1.175 * line + blend, h + rough * 0.0001) * (1.0 - 0.75 * steep));     // snow
     return mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
   }
@@ -2110,7 +2110,7 @@ const TREE_VS = `
   // rest_: between two pictures, place in the tree, density
   void main() {
     vec3 up = normalize(middle + glow.xyz), way = offset + glow.xyz;
-    float away = length(way), size = glow.w * grown * smoothstep(${WOODS.toFixed(6)}, ${(WOODS * 0.7).toFixed(6)}, away);
+    float away = length(way), last = ${WOODS.toFixed(6)} * (0.55 + 0.45 * fract(coarse.w * 7.3 + coarse.y * 3.1)), size = glow.w * grown * smoothstep(last, last * 0.86, away);      // last: how far away this tree is drawn. Each has its own, so the forest has no edge
     way += up * size * 0.5;
     vec3 to = -normalize(way);
     float over = clamp(dot(to, up), 0.0, 0.9999);
@@ -2180,7 +2180,7 @@ const TREE_FS = `
 const GROUND_FS = `
   precision highp float;
   varying vec3 way, q, slope, near; varying vec4 data;
-  uniform vec3 low, high, accent, mesh, tops_, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT} ${MIST}
+  uniform vec3 low, high, accent, mesh, tops_[3], base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT} ${MIST}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
@@ -2256,17 +2256,25 @@ const GROUND_FS = `
       float falls = clamp(length(n - up * dot(n, up)), 0.010, 0.07);
       h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * min(falls * 0.000005, 0.0000004) * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
-        float wet_ = damp_(up, seed, px), wood = woods(up, seed, g, h, wet_, px);
+        float wet_ = damp_(up, seed, px), wood = woods(up, seed, g, h, wet_, px) * smoothstep(0.5, 0.25, 1.0 - dot(n, up));
         c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), wet_, wood, px);
         uneven = mix(0.07, 0.13, steep) * (1.0 - 0.4 * ice);
         if (wood > 0.0) {                              // the tops of trees from afar, and the dark ground below them from nearby
-          float under = smoothstep(${WOODS.toFixed(6)}, ${(WOODS * 0.55).toFixed(6)}, away), seen = smoothstep(0.34, 0.07, px * ${CROWNS}.0), patch_ = noise(base[3] + turned[3] * 19000.0) - 0.5, crowns = noise(base[5] + turned[5] * 430000.0);
-          if (seen > 0.0 && under < 1.0) {             // round crowns with dark gaps in between, and light on the side of the sun
-            vec3 x = tops_ + near * ${CROWNS}.0 + vec3(2.6, -1.8, 2.2) * noise(base[4] + turned[4] * 90000.0) + vec3(-0.7, 0.9, 0.6) * crowns, flat_ = sun - up * dot(sun, up);
-            float gap = lines(x, 0.0), lit_ = lines(x + 0.16 * flat_, 0.0);
-            c *= 1.0 + wood * (1.0 - under) * seen * (0.30 - 0.85 * gap * gap * gap + 1.3 * (lit_ - gap) + 0.7 * (crowns - 0.5));
+          float under = smoothstep(${(WOODS * 0.88).toFixed(6)}, ${(WOODS * 0.48).toFixed(6)}, away), patch_ = noise(base[3] + turned[3] * 19000.0) - 0.5, crowns = noise(base[5] + turned[5] * 430000.0), leafy_ = 1.0;
+          // Conifers are darker, and so is any forest at a slant, where one sees the sides of the trees.
+          float north = abs(up.y), cold = max(smoothstep(0.38, 0.66, north), smoothstep(0.25, 0.6, h / mix(0.0014, 0.00015, sqrt(north) * north))), shady_ = mix(1.0, 0.74, cold) * mix(0.87, 1.0, smoothstep(0.04, 0.35, -dot(d, up)));
+          if (under < 1.0 && px < 0.00003) {           // round crowns with dark gaps in between, and light on the side of the sun. Further away, whole groups of trees
+            vec3 flat_ = sun - up * dot(sun, up), bent = vec3(0.75, -0.55, 0.65) * (px < 0.000004 ? noise(base[4] + turned[4] * 90000.0) : 0.5), wide_ = vec3(1.2, 1.3, -1.1) * patch_;     // bent only a little, or the crowns become strands
+            ${[1, 3, 9].map((wide, i) => `{
+              float seen = smoothstep(0.42, 0.10, px * ${(CROWNS / wide).toFixed(1)});
+              if (seen > 0.0) {
+                vec3 x = tops_[${i}] + near * ${(CROWNS / wide).toFixed(1)} + ${['bent + vec3(-0.12, 0.15, 0.10) * crowns', 'bent * 0.35 + wide_', 'wide_ * 0.5'][i]};
+                float gap = lines(x, 0.0), lit_ = lines(x + 0.16 * flat_, 0.0);
+                leafy_ *= 1.0 + seen * ${['1.0', '0.62', '0.50'][i]} * (0.30 - 0.85 * gap * gap * gap + 1.3 * (lit_ - gap));
+              }
+            }`).join(' ')}
           }
-          c *= 1.0 + wood * (0.5 * patch_ - 0.12);
+          c *= mix(vec3(1.0), vec3(1.08, 1.03, 0.80) * leafy_ * mix(vec3(0.94, 1.0, 1.0), vec3(1.14, 1.03, 0.92), smoothstep(0.35, 0.65, crowns)) * shady_, wood * (1.0 - under) * smoothstep(0.0002, 0.00003, px)) * (1.0 + wood * (0.5 * patch_ - 0.12));
           c = mix(c, (vec3(0.030, 0.030, 0.014) + 0.30 * c) * (0.45 + 0.9 * noise(base[6] + turned[6] * 2000000.0)), 0.85 * wood * under);
           uneven = mix(uneven, 0.16, wood);
         }
