@@ -1811,6 +1811,30 @@ const GROUND_FS = `
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
   vec3 turned[9];
   float grain(vec3 from, float often, vec3 near) { return speckle(from + near * often, often, px); }
+  // The same noise, and in xyz how fast it rises in each direction.
+  vec4 rising(vec3 p) {
+    vec3 i = floor(p), f = p - i, w = f * f * (3.0 - 2.0 * f);
+    i -= 289.0 * floor((i + 0.5) / 289.0);
+    vec4 a = perm(perm(vec4(i.x, i.x + 1.0, i.x, i.x + 1.0)) + vec4(i.y, i.y, i.y + 1.0, i.y + 1.0));
+    vec4 v = perm(a + i.z), dz = perm(a + i.z + 1.0) - v;
+    v += dz * w.z;
+    vec2 x = mix(v.xy, v.zw, w.y), y = v.zw - v.xy, z = mix(dz.xy, dz.zw, w.y);
+    return vec4(vec3(x.y - x.x, mix(y.x, y.y, w.x), mix(z.x, z.y, w.x)) * 6.0 * f * (1.0 - f), mix(x.x, x.y, w.x)) / 288.0;
+  }
+  // Layers of grain, from the finest to the coarsest: how light or dark they make the ground, and how they tilt it.
+  // Each is as steep as a layer of hills, so the ground is as rough below the size of its triangles as above it. What
+  // the triangles can show is left to them. They never get smaller than 0.0000001, however close the viewer is.
+  float rough, askew;                                  // askew: the size of a pixel on ground seen at a slant
+  vec3 tilt;
+  void layer(vec3 from, float often, vec3 near, float much) {
+    tilt = tilt * mat3(${TWIST.map(v => v.toFixed(9))});    // from the grid of the finer layer to that of this one
+    float seen = smoothstep(0.45, 0.02, px * often);
+    if (seen <= 0.0) return;
+    vec3 p = from + near * often;
+    vec4 n = rising(p + 0.2 * sin(p.yzx * 1.695797));  // bent like speckle(), which also bends the slope
+    rough += much * (n.w - 0.5) * seen;
+    tilt += (n.xyz + (n.xyz * 0.3391594 * cos(p.yzx * 1.695797)).zxy) * smoothstep(0.45, 0.05, askew * often) * smoothstep(0.006, 0.04, max(askew, 0.000000004) * often);
+  }
   void main() {
     float away = length(way), g = data.x, h = data.y, fine = data.z;
     vec3 d = way / away, up = normalize(q), n = normalize(slope), c, own = vec3(0.0);
@@ -1828,20 +1852,23 @@ const GROUND_FS = `
     turned[1] = twist * turned[0]; turned[2] = twist * turned[1]; turned[3] = twist * turned[2];
     if (px < 0.000004) { turned[4] = twist * turned[3]; turned[5] = twist * turned[4]; turned[6] = twist * turned[5]; turned[7] = twist * turned[6]; turned[8] = twist * turned[7]; }
     else turned[4] = turned[5] = turned[6] = turned[7] = turned[8] = near;    // too far away for these to show
-    float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), rough = 0.0;
-    if (kind < 1.5 || kind > 2.5 || h > -0.0002)       // not needed for deep water
-      rough = 0.2 * grain(base[0], 170.0, turned[0]) + 0.45 * grain(base[1], 830.0, turned[1]) + 0.7 * grain(base[2], 4100.0, turned[2]) + 0.6 * grain(base[3], 19000.0, turned[3])
-        + 0.6 * grain(base[4], 90000.0, turned[4]) + 0.6 * grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6]) + 0.5 * grain(base[7], 9000000.0, turned[7]) + 0.4 * grain(base[8], 42000000.0, turned[8]);
+    float steep = smoothstep(0.10, 0.28, 1.0 - dot(n, up)), uneven = 0.0;
+    rough = 0.0; tilt = vec3(0.0); askew = away * pixel / sqrt(max(-dot(d, up), 0.08));
+    if (kind < 1.5 || kind > 2.5 || h > -0.0002) {     // not needed for deep water
+      ${GRAINS.map((often, i) => `layer(base[${i}], ${often}.0, turned[${i}], ${[0.2, 0.45, 0.7, 0.6, 0.6, 0.6, 0.5, 0.5, 0.4][i].toFixed(2)});`).reverse().join(' ')}
+    }
     float mirror = 0.0, blur = 0.0, sunny = dot(up, sun);
     if (kind < 1.5) {                                  // rock and ice
       c = rocky(low, high, accent, up, g, fine, h, rough, seed, px);
       c = mix(c, low * 0.8 + 0.05, steep * 0.6) * (1.0 + 0.7 * rough);
+      uneven = 0.16;
     } else if (kind < 2.5) {
       float ice = ice_(up, g);
       // A less even waterline than the triangles of the ground would give.
       h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * 0.0000004 * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
         c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), damp_(up, seed, px), px);
+        uneven = mix(0.07, 0.13, steep) * (1.0 - 0.4 * ice);
       } else {
         n = up;
         mirror = 1.0 - ice;
@@ -1870,13 +1897,14 @@ const GROUND_FS = `
     } else {                                           // a crust with rivers of lava
       c = crust(low, high, g, fine, h, rough);
       own = molten(accent, g, fine, h, up, seed, px);
-      if (h > 0.0) own *= 0.25 + 0.75 * smoothstep(0.0001, 0.0, h);
+      if (h > 0.0) { own *= 0.25 + 0.75 * smoothstep(0.0001, 0.0, h); uneven = 0.16; }
       else {
         n = up;
         float crust = noise(q * 240.0 + vec3(time * 0.02)) * 0.45 + mix(0.5, noise(base[2] + turned[2] * 4100.0 - vec3(time * 0.08)), smoothstep(0.6, 0.15, px * 4100.0)) * 0.35 + 0.1 + grain(base[3], 19000.0, turned[3]) * 0.4 + grain(base[4], 90000.0, turned[4]) * 0.4 + grain(base[5], 430000.0, turned[5]) * 0.4;
         own = accent * mix(1.0, mix(0.25, 2.2, smoothstep(0.35, 0.65, crust)), smoothstep(0.7, 0.2, px * 240.0));
       }
     }
+    if (uneven > 0.0) n = normalize(n - (tilt - up * dot(tilt, up)) * uneven);
     float lean = 0.0;
     if (kind < 1.5 && px > 0.00001) {                  // craters too small for the triangles of the ground to show
       float step_ = max(px * 1.5, 0.0001);
