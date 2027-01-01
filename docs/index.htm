@@ -36,7 +36,7 @@
 <script>
 // Monte Carlo in 3D: random dots rain down, and the ones that land inside
 // invisible solid letters light up as stars. Drag (or use the arrow keys) to look
-// around; click, tap or press space to open a black hole that swallows the word.
+// around; double-click, double-tap or press space to open a black hole that swallows the word.
 // W, A, S and D fly, E and Q rise and sink, shift goes faster, and R flies back.
 // Up close, every star turns out to have planets of its own, and closer still, those
 // with solid ground have mountains and seas. Flying on into the ground leads to its grains,
@@ -558,7 +558,7 @@ function explore() {
 const CLEAR = 0.0000012;                 // how far above the ground the viewer stays
 const PATCH = 32, DEEPEST = 19;        // squares along each side of a patch, and how often it can be split
 const SPLIT = 2.5;                     // split a patch when it is closer than this many times its size
-const PATCH_FLOATS = 13;
+const PATCH_FLOATS = 14;
 // Turns each finer layer of noise a little further, so that their grids don't line up and show.
 const TWIST = rotation([0.48, 0.6, 0.64], 1.1), [T0, T1, T2, T3, T4, T5, T6, T7, T8] = TWIST;
 const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 20000000, 42000000, 90000000, 200000000];   // how fine the noise in the colours of the ground is
@@ -711,6 +711,18 @@ function slopesOf(at, height, row, floor) {
   return slopes;
 }
 
+// How high mist reaches: a little above the valleys around a place, and further where the hills are high. Where it is dry,
+// it stays below the ground. Found at a few points of a patch, with straight lines in between.
+const POND = Array.from({ length: 14 }, (_, i) => { const a = i * 2.4, r = 0.00095 * Math.sqrt((i + 0.5) / 14); return [Math.cos(a) * r, Math.sin(a) * r]; });
+function mistAt(look, q) {
+  survey(look, ...q, 11);
+  const dry = drynessAt(q, land.large, look.seed), [u, v] = plane(q);
+  if (land.large < SEA - 0.004 || dry > 0.34) return -0.001;
+  const around = POND.map(([a, b]) => Math.max(0, survey(look, ...unit(q.map((x, c) => x + u[c] * a + v[c] * b)), 11))).sort((a, b) => a - b);
+  const low = (around[0] + around[1] + around[2]) / 3, hilly = around[7] - low;
+  return low + 0.000006 + Math.min(0.00012, 0.38 * hilly) - 0.0006 * smooth(0.10, 0.34, dry);
+}
+
 const ROW = PATCH + 3;                 // one more row on every side: first to find slopes, then as a skirt
 function buildPatch(look, side, depth, i, j) {
   const part = 1 / 2 ** depth, size = Math.PI / 2 * part, floor = level(look), n = ROW * ROW;
@@ -731,6 +743,14 @@ function buildPatch(look, side, depth, i, j) {
     places.set(q, 3 * k);
   }
   const slopesBefore = slopesOf(places, before, wide, floor);
+  const pools = look.kind === OCEAN && depth > 7 && height.some(h => h > 0) ? depth > 12 ? 1 : 4 : 0, mist = [];
+  for (let b = 0; pools && b <= pools; b++) for (let a = 0; a <= pools; a++) mist.push(mistAt(look, onBall(SIDES[side], (i + a / pools) * part, (j + b / pools) * part)));
+  const mistOn = (x, y) => {                           // from 0 to 1 across the patch
+    if (!pools) return -0.001;
+    x = Math.min(x, 0.9999) * pools; y = Math.min(y, 0.9999) * pools;
+    const a = Math.floor(x), b = Math.floor(y), k = b * (pools + 1) + a, u = x - a, v = y - b;
+    return (mist[k] * (1 - u) + mist[k + 1] * u) * (1 - v) + (mist[k + pools + 1] * (1 - u) + mist[k + pools + 2] * u) * v;
+  };
   const data = new Float32Array(PATCH_FLOATS * n);
   for (let b = 0, k = 0; b < ROW; b++) for (let a = 0; a < ROW; a++, k++) {
     const x = Math.max(1, Math.min(ROW - 2, a)), y = Math.max(1, Math.min(ROW - 2, b)), m = y * ROW + x;
@@ -748,11 +768,12 @@ function buildPatch(look, side, depth, i, j) {
     data[o + 7] = height[m];
     data[o + 11] = (before[p] + before[q]) / 2;
     data[o + 12] = fine[m];
+    data[o + 13] = mistOn((x - 1) / PATCH, (y - 1) / PATCH);
   }
   const rise = Math.max(height[(n - 1) / 2], floor), most = height.reduce((a, b) => Math.max(a, b)), buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-  const trees = crowd && look.kind === OCEAN && depth === GROVE && most > 0.00001 ? plant(look, side, i, j, middle, at, height, large, slopes) : null;
+  const trees = crowd && look.kind === OCEAN && depth === GROVE && most > 0.00001 ? plant(look, side, i, j, middle, at, height, large, slopes, mistOn) : null;
   return { trees, side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count, born: -1e9, listed: 0,
            peak: Math.max(most, floor), flat: most < -0.00005 && floor === 0 };      // flat: open water, or a lake of lava
 }
@@ -778,7 +799,7 @@ function wetness(q, seed) {            // the same as damp_() in the shaders, fr
 const drynessAt = (q, g, seed) => (g - SEA) * 1.6 + 0.9 * (wetness(q, seed) - 0.5) + 0.30 * smooth(0.30, 0, Math.abs(Math.abs(q[1]) - 0.42));
 
 // The trees of one patch: for each its place, height, kind, colour, and how dense the forest is.
-function plant(look, side, i, j, middle, at, height, large, slopes) {
+function plant(look, side, i, j, middle, at, height, large, slopes, mistOn) {
   let luck = ((side * 7919 + i) * 104729 + j * 15485863) % 2147483647 || 1;
   const random = () => (luck = luck * 48271 % 2147483647) / 2147483647;
   const many = Math.round(Math.PI / 2 / 2 ** GROVE / 0.0000037), trees = [], bushes = [], s = look.seed, rough = [], COARSE = 8;
@@ -806,21 +827,21 @@ function plant(look, side, i, j, middle, at, height, large, slopes) {
     const cold = Math.max(smooth(0.38, 0.66, north), smooth(0.25, 0.6, h / line)), warm = smooth(0.36, 0.26, north), one = kind * 97 % 1;
     const what = h < 0.00003 && warm > 0.5 && kind < 0.5 ? PALM : kind < cold ? PINES[Math.floor(one * 2)] : one < warm ? JUNGLE[Math.floor(kind * 53 % 1 * 4)] : BROAD[Math.floor(kind * 53 % 1 * 3)];
     const tall = TALL_ * (0.62 + 0.5 * size) * (what === GIANT_TREE ? 1.45 : what === PALM ? 0.8 : 1) * (0.55 + 0.45 * Math.min(1, wood * 1.5));
-    trees.push(...q.map((v, c) => v * (1 + h - 0.0000004) - middle[c]), tall, what + (size * 31 % 1 < 0.5 ? 0 : 0.5), tint, wood, size);
+    trees.push(...q.map((v, c) => v * (1 + h - 0.0000004) - middle[c]), tall, what + (size * 31 % 1 < 0.5 ? 0 : 0.5), tint, wood, size, mistOn(x, y));
   }
   // Bushes and young trees between them: only their crowns, close to the ground.
-  const grown = trees.length / 8;
+  const grown = trees.length / 9;
   for (let n = 0; n < grown; n++) {
-    const o = 8 * n, tall = TALL_ * (0.20 + 0.25 * random() ** 2);
+    const o = 9 * n, tall = TALL_ * (0.20 + 0.25 * random() ** 2);
     if (trees[o + 6] < 0.3) continue;
     const up = unit(middle), [u, v] = plane(up), a = random() * 7, far = 0.0000012 + 0.0000014 * random();
-    bushes.push(...[0, 1, 2].map(c => trees[o + c] + (u[c] * Math.cos(a) + v[c] * Math.sin(a)) * far - up[c] * tall * 0.30), tall, BROAD[n % 3] + (random() < 0.5 ? 0 : 0.5), random(), trees[o + 6], random());
+    bushes.push(...[0, 1, 2].map(c => trees[o + c] + (u[c] * Math.cos(a) + v[c] * Math.sin(a)) * far - up[c] * tall * 0.30), tall, BROAD[n % 3] + (random() < 0.5 ? 0 : 0.5), random(), trees[o + 6], random(), trees[o + 8]);
   }
   if (!trees.length) return null;
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...trees, ...bushes]), gl.STATIC_DRAW);
-  return { buffer, many: trees.length / 8, all: (trees.length + bushes.length) / 8, since: 0, seen: 0 };
+  return { buffer, many: trees.length / 9, all: (trees.length + bushes.length) / 9, since: 0, seen: 0 };
 }
 
 let ground = null;                     // the planet that shows its terrain
@@ -962,7 +983,7 @@ function drawGround(turning, sun, light, fade) {
     for (const p of patches) {
       place(u, p);
       gl.bindBuffer(gl.ARRAY_BUFFER, p.buffer);
-      [4, 4, 4, 1].forEach((size, i) => gl.vertexAttribPointer(i, size, gl.FLOAT, false, 4 * PATCH_FLOATS, 16 * i));
+      [4, 4, 4, 2].forEach((size, i) => gl.vertexAttribPointer(i, size, gl.FLOAT, false, 4 * PATCH_FLOATS, 16 * i));
       gl.drawElements(gl.TRIANGLES, 6 * (ROW - 1) ** 2, gl.UNSIGNED_SHORT, 0);
     }
   };
@@ -980,20 +1001,18 @@ function drawGround(turning, sun, light, fade) {
     gl.uniform1i(u('trees'), 1);
     gl.disable(gl.BLEND);
     gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    gl.disableVertexAttribArray(3);
     gl.bindBuffer(gl.ARRAY_BUFFER, square);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    for (const i of [1, 2]) crowd.vertexAttribDivisorANGLE(i, 1);
+    for (const i of [1, 2, 3]) crowd.vertexAttribDivisorANGLE(i, 1);
     for (const p of groves) {
       gl.uniform3fv(u('middle'), p.middle);
       gl.uniform3fv(u('offset'), p.middle.map((x, i) => x - view[i]));
       gl.uniform1f(u('grown'), still.matches ? 1 : smooth(0, SPROUT, now - p.trees.since));
       gl.bindBuffer(gl.ARRAY_BUFFER, p.trees.buffer);
-      for (const i of [1, 2]) gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, 16 * (i - 1));
+      for (const i of [1, 2, 3]) gl.vertexAttribPointer(i, i < 3 ? 4 : 1, gl.FLOAT, false, 36, 16 * (i - 1));
       crowd.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, distance(p) < 0.00015 ? p.trees.all : p.trees.many);
     }
-    for (const i of [1, 2]) crowd.vertexAttribDivisorANGLE(i, 0);
-    gl.enableVertexAttribArray(3);
+    for (const i of [1, 2, 3]) crowd.vertexAttribDivisorANGLE(i, 0);
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     gl.enable(gl.BLEND);
   }
@@ -2036,9 +2055,9 @@ const GAS_FS = `
     gl_FragColor = vec4(c, a) * fade;
   }`;
 const GROUND_VS = `
-  attribute vec4 at, glow, coarse; attribute float extra;   // place and noise; slope and height; both again, before splitting
+  attribute vec4 at, glow, coarse; attribute vec2 extra;   // place and noise; slope and height; both again, before splitting; more noise, and how high mist reaches
   ${PLACE} uniform float level, fresh;
-  varying vec3 way, q, slope, near; varying vec3 data;
+  varying vec3 way, q, slope, near; varying vec4 data;
   invariant gl_Position;
   void main() {
     q = middle + at.xyz;
@@ -2048,9 +2067,32 @@ const GROUND_VS = `
     float height = mix(glow.w, coarse.w, gone);
     way = offset + at.xyz + q * max(height, level);
     slope = mix(glow.xyz, coarse.xyz, gone);
-    data = vec3(at.w, height, extra);
+    data = vec4(at.w, height, extra);
     gl_Position = onScreen(way);
   }`;
+// Mist in the valleys, most of it while the sun is low. d, away: the line of sight and how long it is; height: of the
+// ground or the tree there; top: how high the mist reaches.
+const MIST = `
+  float pooled(float x) { return x < -20.0 ? x : -log(1.0 + exp(-min(x, 30.0))); }
+  float bright_;
+  float mist(vec3 viewer, vec3 d, float away, float height, float top, float sunny) {
+    float to = max(height, 0.0), from = max(length(viewer) - 1.0, to);       // looking up, only the mist over there counts
+    if (top < -0.00004 || from > 0.006) return 0.0;
+    // Lumps on top, where the line of sight goes in. Some valleys have none.
+    vec3 p = viewer + d * (away - min(away * clamp((top - to) / max(from - to, 1e-7), 0.0, 1.0), 0.00012));
+    float some = lump(p * 97.0 + seed * 0.37).r;
+    if (some < 0.44) return 0.0;
+    float lumps_ = lump(p * 410.0 + vec3(time * 0.0004, 0.0, seed)).r * 0.55 + lump(BENT * p * 1330.0 - vec3(0.0, time * 0.001, 0.0)).r * 0.30
+      + lump(p * 4300.0 + vec3(0.0, 0.0, time * 0.002)).r * 0.15;
+    top += (lumps_ - 0.52) * 0.00016 - 0.00012 * smoothstep(0.58, 0.44, some);
+    bright_ = 0.78 + 0.45 * lumps_;
+    float a = (from - top) / 0.000008, b = (to - top) / 0.000008, much = abs(a - b) < 0.02 ? 1.0 / (1.0 + exp(clamp(a, -30.0, 30.0))) : (pooled(a) - pooled(b)) / (a - b);
+    // Thinner right around the viewer. Valleys are not wide, so from far away there is no more of it.
+    away = min(away, 0.00045);
+    much *= away * away / (away + 0.00004) * 24000.0 * mix(0.45, 1.0, smoothstep(0.85, 0.3, sunny));
+    return (1.0 - exp(-much)) * smoothstep(0.005, 0.0015, from) * 0.95;
+  }
+  vec3 misty(vec3 warm, vec3 above, float sunny) { return (warm * (0.50 + 0.75 * max(sunny, 0.0)) * 1.25 + above * 0.5) * vec3(0.94, 0.97, 1.0) * bright_ + 0.02; }`;
 // A tree that was grown, seen from one of four heights. The colours hold which way each spot faces, and how much light
 // gets to it: below 0.3 that is bark, and above it leaves.
 const SAPLING_VS = `
@@ -2062,8 +2104,8 @@ const SAPLING_VS = `
   }`;
 const SAPLING_FS = `precision mediump float; varying vec4 what; void main() { gl_FragColor = what; }`;
 const TREE_VS = `
-  attribute vec2 at; attribute vec4 glow, coarse;      // corner; place and height; kind, colour, how dense the forest is, and luck
-  ${PLACE} uniform vec3 viewer, high; uniform float seed, pixel, grown; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
+  attribute vec2 at; attribute vec4 glow, coarse; attribute float extra;      // corner; place and height; kind, colour, how dense the forest is, and luck; how high mist reaches
+  ${PLACE} uniform vec3 viewer, high; uniform float seed, pixel, grown, time; ${SOLID} ${AIR} ${LUMP} ${WEATHER} ${MIST}
   varying vec4 spots, toSun; varying vec3 warm_, thin, blue_, leaf; varying vec3 rest_, fine_;     // fine_: place in the picture, and how much it is blown up
   // rest_: between two pictures, place in the tree, density
   void main() {
@@ -2082,7 +2124,9 @@ const TREE_VS = `
     rest_ = vec3(row - low_, 0.5 + at.y * ${ROOM.toFixed(3)} * dot(high_, up), coarse.z);
     float sunny = dot(up, sun);
     toSun = vec4(dot(sun, side) * turn_, dot(sun, high_), dot(sun, to), dusk(sunny).g);      // and how bright the sky is
-    warm_ = mix(vec3(1.0), light, 0.5) * mix(vec3(smoothstep(-0.1, 0.1, sunny)), dusk(sunny), min(1.0, air.a * 2.0)) * shade(up, sun, seed, 0.0001);
+    vec3 clear_ = mix(vec3(1.0), light, 0.5) * mix(vec3(smoothstep(-0.1, 0.1, sunny)), dusk(sunny), min(1.0, air.a * 2.0));
+    float open_ = shade(up, sun, seed, 0.0001);
+    warm_ = clear_ * open_;
     // Some are yellower, and some darker. Conifers are the darkest.
     leaf = vec3(1.22, 0.84, 0.50) * high * mix(0.50, 0.95, coarse.w) * mix(vec3(0.9, 1.0, 1.0), vec3(1.45, 1.10, 0.75), coarse.y * coarse.y) * (kind_ > 3.5 && kind_ < 5.5 ? 0.62 : 1.0);
     fine_ = vec3((at + kind_ * 2.0 + coarse.w * 9.0) * 128.0, size * ${(2 * ROOM).toFixed(3)} / 256.0 / (away * pixel));
@@ -2090,6 +2134,9 @@ const TREE_VS = `
     float b = dot(viewer, d);
     blue_ = haze(viewer - d * b, d, b, b + length(spot), 23.0) * mix(vec3(1.0), light, 0.5);
     thin = through;
+    float white = mist(viewer, d, length(spot), dot(middle + glow.xyz, up) - 1.0 + size * max(rest_.y, 0.0), extra, sunny);
+    blue_ += misty(clear_ * mix(0.4, 1.0, open_), air.rgb * air.a * dusk(sunny), sunny) * white * through;
+    thin *= 1.0 - white;
     gl_Position = onScreen(spot);
   }`;
 const TREE_FS = `
@@ -2132,8 +2179,8 @@ const TREE_FS = `
 // base: where the middle of the patch is in each of the fine noises.
 const GROUND_FS = `
   precision highp float;
-  varying vec3 way, q, slope, near; varying vec3 data;
-  uniform vec3 low, high, accent, mesh, tops_, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
+  varying vec3 way, q, slope, near; varying vec4 data;
+  uniform vec3 low, high, accent, mesh, tops_, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT} ${MIST}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
@@ -2327,6 +2374,10 @@ const GROUND_FS = `
       vec3 mirrored = above * mix(0.95, 0.42, sqrt(high_)) * mix(0.45, 1.0, low_) + 0.006;
       c = mix(c, mirrored, shine);
       c += warm * mix(gold(sunny), vec3(1.0), 0.6 * low_) * glint(n, d, sun, 0.003 + blur * mix(0.25 + 0.65 * lump(up * 2.0 + seed).r, 0.6, low_)) * open * smoothstep(-0.02, 0.1, sunny) * mirror;
+    }
+    if (kind > 1.5 && kind < 2.5) {
+      float white = mist(viewer, d, away, data.y, data.w, sunny);
+      if (white > 0.0) c = mix(c, misty(warm * mix(0.4, 1.0, open), above, sunny), white);
     }
     float b = dot(viewer, d);
     vec3 blue = haze(viewer - d * b, d, b, b + away, mix(34.0, 23.0, low_)) * mix(vec3(1.0), light, 0.5);
@@ -3497,6 +3548,7 @@ canvas.addEventListener('pointermove', e => {
   yawSpeed = Math.max(-6, Math.min(6, -dx * gain / dt));
   pitchSpeed = Math.max(-6, Math.min(6, dy * gain / dt));
 });
+let tap = null;                        // the last click, until it is too late for a second one
 function release(e) {
   if (!drag || e.pointerId !== drag.id) return;
   const clicked = drag.travelled < 5;
@@ -3504,7 +3556,12 @@ function release(e) {
   if (still.matches || e.timeStamp - drag.at > 80) yawSpeed = pitchSpeed = 0;
   drag = null;
   canvas.classList.remove('dragging');
-  if (clicked && e.type === 'pointerup') collapse(e.clientX, e.clientY);
+  // Two clicks or taps in quick succession, in about the same spot, make a black hole.
+  if (!clicked || e.type !== 'pointerup') return void (tap = null);
+  if (tap && e.timeStamp - tap.at < 400 && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 30) {
+    tap = null;
+    collapse(e.clientX, e.clientY);
+  } else tap = { x: e.clientX, y: e.clientY, at: e.timeStamp };
 }
 canvas.addEventListener('pointerup', release);
 canvas.addEventListener('pointercancel', release);
