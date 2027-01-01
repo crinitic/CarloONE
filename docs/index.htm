@@ -563,6 +563,7 @@ const PATCH_FLOATS = 13;
 const TWIST = rotation([0.48, 0.6, 0.64], 1.1), [T0, T1, T2, T3, T4, T5, T6, T7, T8] = TWIST;
 const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 20000000, 42000000, 90000000, 200000000];   // how fine the noise in the colours of the ground is
 const RIPPLES = 60000000;              // how close the ripples in sand and snow are
+const MESH = 2200000;                  // how close the lines of light are on the ground below the water
 const WIND = [0.48, 0.60, 0.64];       // which way the ripples run
 const DEEP = 0.98;                     // how far into a gas planet the viewer can sink
 const solid = look => look.kind === ROCK || look.kind === OCEAN || look.kind === LAVA;
@@ -870,6 +871,7 @@ function drawGround(turning, sun, light, fade) {
       if (i) turned = see(TWIST, turned);
       return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
     }));
+    gl.uniform3fv(u('mesh'), p.middle.map(x => { x *= MESH; return x - 50 * Math.floor(x / 50); }));
     gl.uniform1f(u('comb'), dot3(p.middle, WIND) * RIPPLES % (2 * Math.PI));
   };
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
@@ -1250,10 +1252,23 @@ const LAND = `
     c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(1.175 * line - blend, 1.175 * line + blend, h + rough * 0.0001) * (1.0 - 0.75 * steep));     // snow
     return mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
   }
-  // Light fades on its way through the water: red first, blue last.
-  vec3 water(vec3 low, vec3 accent, float h, float rough) {
-    vec3 through_ = exp(h * 30000.0 * vec3(3.0, 1.0, 0.8) - vec3(0.25, 0.05, 0.03)), bed = mix(vec3(0.50, 0.43, 0.30), accent, 0.2) * (1.0 + 0.25 * rough);
-    return mix(low * 0.17 + vec3(0.001, 0.004, 0.008), bed * 0.55, through_);
+  // How much of the ground under shallow water is covered in weeds: wide meadows, with bars of pale sand along the coast.
+  float meadows(vec3 q, float seed, float h, float px) {
+    float seen = smoothstep(0.6, 0.12, px * 2600.0), fine = smoothstep(0.6, 0.12, px * 11000.0);
+    if (h > -0.0000008 || h < -0.00012) return 0.0;
+    vec3 p = TURNED * q;
+    float sum = noise(q * 420.0 + seed + h * 160000.0) * 0.50 + noise(p * 1100.0 + seed) * 0.26;
+    sum += (seen > 0.0 ? mix(0.5, noise(q * 2600.0 + seed + 7.0), seen) : 0.5) * 0.15 + (fine > 0.0 ? mix(0.5, noise(p * 11000.0 + seed), fine) : 0.5) * 0.09;
+    return smoothstep(0.45, 0.67, sum) * smoothstep(-0.0000008, -0.000004, h);
+  }
+  vec3 weedy(vec3 bed, float much) { return mix(bed, vec3(0.10, 0.125, 0.075), 0.78 * much); }
+  // Light fades on its way through the water: red first, blue last. So pale sand looks turquoise, then blue, and then
+  // there is only the water itself. bed: the colour of the ground below.
+  vec3 sand_(vec3 accent, float rough) { return mix(vec3(0.82, 0.76, 0.60), accent, 0.2) * (1.0 + 0.25 * rough); }
+  vec3 water(vec3 low, vec3 bed, float h) {
+    vec3 through_ = exp(h * vec3(480000.0, 46000.0, 34000.0) - vec3(0.12, 0.03, 0.05));
+    vec3 own = low * 0.17 + vec3(0.001, 0.004, 0.008) + (vec3(0.01, 0.26, 0.22) + 0.2 * low) * exp(h * 42000.0) + vec3(0.0, 0.06, 0.17) * exp(h * 15000.0);
+    return bed * through_ + own * (1.0 - through_.g);
   }
   vec3 crust(vec3 low, vec3 high, float g, float k, float h, float rough) {
     return mix(mix(low * 0.7, high * 0.8, smoothstep(0.35, 0.65, g * 0.5 + k * 0.5 + rough * 0.8)), high * 1.2 + 0.02, 0.75 * tops(h - (abs(k - 0.48) - 0.022) * 0.006)) * (1.0 + rough);
@@ -1676,7 +1691,7 @@ const BODY_FS = `
       c = rocky(low, high, accent, q, l.x, l.y, l.z, rough, seed, px) * (1.0 + 0.7 * rough);
     } else if (kind < 2.5) {                           // oceans, land and ice caps
       float ice = ice_(q, l.x), wet = clamp(0.5 - l.z / max(px * 0.006, 1e-7), 0.0, 1.0);
-      c = mix(dry(high, accent, l.x, max(l.z, 0.0), rough, 0.0, ice, abs(q.y), damp_(q, seed, px), px), mix(water(low, accent, min(l.z, 0.0), rough), vec3(0.85, 0.9, 0.95), ice), wet);
+      c = mix(dry(high, accent, l.x, max(l.z, 0.0), rough, 0.0, ice, abs(q.y), damp_(q, seed, px), px), mix(water(low, weedy(sand_(accent, rough), meadows(q, seed, l.z, px)), min(l.z, 0.0)), vec3(0.85, 0.9, 0.95), ice), wet);
       open = shade(q, toSun, seed, px);
       lean *= 1.0 - wet;
       shine = wet * (1.0 - ice);
@@ -1924,7 +1939,7 @@ const GROUND_VS = `
 const GROUND_FS = `
   precision highp float;
   varying vec3 way, q, slope, near; varying vec3 data;
-  uniform vec3 low, high, accent, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
+  uniform vec3 low, high, accent, mesh, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
@@ -1939,6 +1954,14 @@ const GROUND_FS = `
     v += dz * w.z;
     vec2 x = mix(v.xy, v.zw, w.y), y = v.zw - v.xy, z = mix(dz.xy, dz.zw, w.y);
     return vec4(vec3(x.y - x.x, mix(y.x, y.y, w.x), mix(z.x, z.y, w.x)) * 6.0 * f * (1.0 - f), mix(x.x, x.y, w.x)) / 288.0;
+  }
+  // A net of lines, where it is about 1. They run between three grids of cells, as far as can be from the middles of all
+  // of them. The grids are turned and scaled so that the whole repeats after 50.
+  float lines(vec3 x, float time) {
+    const mat3 cells = mat3(-2.0, -1.0, 2.0, 3.0, -2.0, 1.0, 1.0, 2.0, 2.0);
+    x = x * cells * 0.5; float to = length(0.5 - fract(x + time * vec3(0.05, 0.03, 0.04)));
+    x = x * cells * 0.4; to = min(to, length(0.5 - fract(x - time * vec3(0.04, 0.06, 0.03))));
+    x = x * cells * 0.3; return min(to, length(0.5 - fract(x + time * vec3(0.03, -0.05, 0.05)))) / 0.62;
   }
   // Layers of grain, from the finest to the coarsest: how light or dark they make the ground, and how they tilt it.
   // Each is as steep as a layer of hills, so the ground is as rough below the size of its triangles as above it. What
@@ -1982,14 +2005,15 @@ const GROUND_FS = `
       if (kind > 1.5 && kind < 2.5) grit *= 1.0 - 0.6 * max(ice, smoothstep(0.00001, 0.000005, h));      // sand and snow are more even
       rough += grit;
     }
-    float mirror = 0.0, blur = 0.0, sunny = dot(up, sun);
+    float mirror = 0.0, blur = 0.0, sunny = dot(up, sun), clear_ = 0.0;      // clear_: how much of the ground below the water shows
     if (kind < 1.5) {                                  // rock and ice
       c = rocky(low, high, accent, up, g, fine, h, rough, seed, px);
       c = mix(c, low * 0.8 + 0.05, steep * 0.6) * (1.0 + 0.7 * rough);
       uneven = 0.16;
     } else if (kind < 2.5) {
-      // A less even waterline than the triangles of the ground would give.
-      h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * 0.0000004 * smoothstep(0.0000016, 0.0, abs(h));
+      // A less even waterline than the triangles of the ground would give, but not ragged where the ground is flat.
+      float falls = clamp(length(n - up * dot(n, up)), 0.010, 0.07);
+      h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * min(falls * 0.000005, 0.0000004) * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
         c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), damp_(up, seed, px), px);
         uneven = mix(0.07, 0.13, steep) * (1.0 - 0.4 * ice);
@@ -2010,12 +2034,54 @@ const GROUND_FS = `
           }
           blur += steepness * steepness * (1.0 - seen * seen) * 0.35;
         }
-        n = normalize(n);
-        c = water(low, accent, h, rough);
-        if (h > -0.0000003 && px < 0.0000001) {          // foam, along the shore only
-          float wash = sin(-h * 10000000.0 + time * 0.9 + 5.0 * noise(base[5] + turned[5] * 430000.0));
-          float froth = smoothstep(0.35, 0.75, noise(base[6] + turned[6] * 2000000.0 + time * 0.2) * 0.6 + noise(base[7] + turned[7] * 9000000.0) * 0.4 + 0.25 * wash);
-          c = mix(c, vec3(0.75), froth * smoothstep(0.0000003, 0.0, -h) * smoothstep(0.0000001, 0.00000002, px) * 0.6);
+        // And small ones without any direction, which break up the long ones.
+        mat3 twice = twist * twist, to6 = twice * twice * twice, to7 = to6 * twist, to8 = to7 * twist, to9 = to8 * twist;
+        vec3 small_ = vec3(0.0);
+        ${[[6, 2000000, 0.10], [7, 9000000, 0.10], [8, 20000000, 0.09], [9, 42000000, 0.06]].map(([i, often, steep], k) => `{
+          float seen = smoothstep(0.5, 0.1, askew * ${often}.0);
+          if (seen > 0.0) small_ += rising(base[${i}] + turned[${i}] * ${often}.0 + time * vec3(${[[0.2, -0.25, 0.3], [0.5, 0.3, -0.4], [-0.6, 0.7, 0.3], [0.8, -0.5, 0.9]][k]})).xyz * to${i} * ${steep} * seen;
+          blur += ${steep * steep} * (1.0 - seen * seen) * 0.15;
+        }`).join(' ')}
+        n = normalize(n - (small_ - up * dot(small_, up)) * (0.5 + wind));
+        clear_ = exp(h * 45000.0);
+        vec3 bed = sand_(accent, rough);
+        if (clear_ > 0.03) {
+          // Where the line of sight meets the ground below the water, bent by the waves on its way in. Taken as
+          // shallow, or else the smallest wave would throw it far aside, and all of it would flicker.
+          vec3 in_ = refract(d, n, 0.75), aside = (in_ - up * dot(in_, up)) * min(-h, 0.0000015) / max(-dot(in_, up), 0.4);
+          vec3 b5 = twice * twice * twist * aside, b6 = twist * b5, b7 = twist * b6;
+          float sharp_ = smoothstep(0.5, 0.1, askew * 430000.0);
+          // Reefs and weeds, in dark patches with ragged edges, but not right by the shore.
+          float some = noise(base[5] + (turned[5] + b5) * 430000.0), tufts = mix(0.5, noise(base[6] + (turned[6] + b6) * 2000000.0), smoothstep(0.5, 0.1, askew * 2000000.0));
+          float weeds = noise(base[3] + turned[3] * 19000.0) * 0.36 + noise(base[4] + turned[4] * 90000.0) * 0.28 + mix(0.5, some, sharp_) * 0.22 + tufts * 0.14;
+          float meadow = meadows(up, seed, h, px), patch_ = smoothstep(0.7, 0.15, px * 90000.0) * smoothstep(-0.0000008, -0.000003, h);
+          // More of them in the meadows, with gaps, and only a few on the sand.
+          meadow = mix(meadow, smoothstep(0.50, 0.72, weeds + 0.20 * meadow - 0.04), patch_);
+          bed = weedy(bed, meadow) * (1.0 + 0.35 * (some - 0.5) * sharp_ + 0.35 * (tufts - 0.5));
+          // The surface gathers sunlight into a net of bright lines, which are sharpest where it is not too deep.
+          float net = smoothstep(0.30, 0.06, askew * ${MESH}.0) * smoothstep(0.0, -0.0000004, h) * exp(h * 70000.0) * max(sunny, 0.0);
+          if (net > 0.0) {
+            float to_ = lines(mesh + (near + aside) * ${MESH}.0 + vec3(2.4, -1.6, 2.0) * some + vec3(-0.5, 0.6, 0.5) * tufts
+              + 0.16 * sin(6.2831853 * (base[5] + (turned[5] + b5) * 430000.0) + time * vec3(0.5, 0.4, -0.45)), time);
+            to_ *= to_;
+            bed *= 1.0 + net * (4.5 * to_ * to_ * to_ - 0.48) * (0.35 + 1.3 * some);
+          }
+        }
+        c = water(low, bed, h * (1.5 - 0.5 * max(-dot(d, up), 0.0)));
+        float from = -h / (0.000060 * falls);            // how far from the shore, going by how steep the ground is
+        if (from < 2.2 && px < 0.000004) {               // surf: waves break, and roll towards the shore as lace
+          float near_ = smoothstep(0.30, 0.06, askew * ${MESH}.0), uneven_ = noise(base[4] + turned[4] * 90000.0), some_ = noise(base[5] + turned[5] * 430000.0);
+          float set = fract(from * 2.3 + time * 0.16 + 1.5 * uneven_ + 0.35 * some_), lace = 0.62;
+          if (near_ > 0.0) {                             // large holes, and small ones between them
+            vec3 x = mesh + near * ${MESH}.0 + vec3(3.0, -2.0, 2.5) * some_;
+            float fine_ = smoothstep(0.30, 0.06, askew * ${MESH * 3}.0);
+            lace = mix(lace, 0.50 * lines(x, time * 0.4) + 0.38 * (fine_ > 0.0 ? mix(0.66, lines(x * 3.0, time * 0.6), fine_) : 0.66) + 0.24 * noise(base[7] + turned[7] * 9000000.0), near_);
+          }
+          // Thickest where a wave has just broken, and thinner and thinner behind it. Little of it out at sea.
+          float much = (0.85 * exp(-set * 2.6) * smoothstep(0.0, 0.06, set) + 0.22 * smoothstep(0.25, 0.0, from)) * smoothstep(2.1, 0.5, from + 0.9 * uneven_);
+          float froth = smoothstep(0.92 - 0.62 * much, 1.22 - 0.62 * much, lace + 0.12) * smoothstep(0.02, 0.15, much);
+          c = mix(c, vec3(0.95, 0.97, 0.97), 0.92 * froth);
+          mirror *= 1.0 - 0.8 * froth; clear_ *= 1.0 - froth;
         }
         c = mix(c, vec3(0.85, 0.9, 0.95), ice);
       }
@@ -2047,9 +2113,9 @@ const GROUND_FS = `
     vec3 above = air.rgb * air.a * dusk(sunny);
     float open = kind > 1.5 && kind < 2.5 ? shade(up, sun, seed, px) : 1.0;
     // Up here in the dark, eyes are used to brighter light than on the ground.
-    c = c * (warm * open * sunlit(dot(n, sun) - lean, air.a) * 1.7 + above * mix(0.10, 0.3, low_) + vec3(0.045, 0.055, 0.08) * mix(0.25, 1.0, low_)) + own;
+    c = c * (warm * open * sunlit(dot(mirror > 0.0 ? normalize(mix(n, up, 0.7)) : n, sun) - lean, air.a) * 1.7 + above * mix(0.10, 0.3, low_) + vec3(0.045, 0.055, 0.08) * mix(0.25, 1.0, low_)) + own;
     if (mirror > 0.0) {
-      float facing = max(dot(n, -d), 0.0), shine = mirror * (0.02 + 0.98 * pow(1.0 - facing, 5.0) / (1.0 + 14.0 * sqrt(blur)));
+      float facing = max(dot(n, -d), 0.0), shine = mirror * (1.0 - 0.6 * clear_ * low_) * (0.02 + 0.98 * pow(1.0 - facing, 5.0) / (1.0 + 14.0 * sqrt(blur)));
       float high_ = abs(dot(reflect(d, n), up));
       // The sky it reflects is brighter near the horizon.
       vec3 mirrored = above * mix(0.95, 0.42, sqrt(high_)) * mix(0.45, 1.0, low_) + 0.006;
