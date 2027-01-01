@@ -563,6 +563,7 @@ const PATCH_FLOATS = 13;
 const TWIST = rotation([0.48, 0.6, 0.64], 1.1), [T0, T1, T2, T3, T4, T5, T6, T7, T8] = TWIST;
 const GRAINS = [170, 830, 4100, 19000, 90000, 430000, 2000000, 9000000, 20000000, 42000000, 90000000, 200000000];   // how fine the noise in the colours of the ground is
 const RIPPLES = 60000000;              // how close the ripples in sand and snow are
+const CROWNS = 150000;                 // how close the tops of trees are in forests far away
 const MESH = 2200000;                  // how close the lines of light are on the ground below the water
 const WIND = [0.48, 0.60, 0.64];       // which way the ripples run
 const DEEP = 0.98;                     // how far into a gas planet the viewer can sink
@@ -751,8 +752,75 @@ function buildPatch(look, side, depth, i, j) {
   const rise = Math.max(height[(n - 1) / 2], floor), most = height.reduce((a, b) => Math.max(a, b)), buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-  return { side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count, born: -1e9, listed: 0,
+  const trees = crowd && look.kind === OCEAN && depth === GROVE && most > 0.00001 ? plant(look, side, i, j, middle, at, height, large, slopes) : null;
+  return { trees, side, depth, i, j, size, middle, top: middle.map(x => x * (1 + rise)), buffer, used: count, born: -1e9, listed: 0,
            peak: Math.max(most, floor), flat: most < -0.00005 && floor === 0 };      // flat: open water, or a lake of lava
+}
+
+// ---- Trees: a few are grown when the page opens, and painted from four heights. Those pictures make up the forests. ----
+
+const WOODS = 0.0009;                  // how far away trees are drawn one by one. Beyond, the ground is painted like their tops.
+const GROVE = 13;                      // the depth of the patches that hold the trees
+const TALL_ = 0.0000078;               // how high a tree is
+const ROOM = 0.62;                     // half the width of the picture of a tree
+const SPROUT = 700;                    // milliseconds for new trees to rise
+const BROAD = [0, 1, 2], PINES = [4, 5], GIANT_TREE = 6, PALM = 7, JUNGLE = [3, 3, 1, GIANT_TREE];
+
+function wetness(q, seed) {            // the same as damp_() in the shaders, from nearby
+  let sum = noise(q[0] * 5 + seed + 11, q[1] * 5 + seed + 11, q[2] * 5 + seed + 11) * 0.6 + noise(q[0] * 23 + seed + 29, q[1] * 23 + seed + 29, q[2] * 23 + seed + 29) * 0.4;
+  for (let i = 0, often = 61, p = q; i < 4; i++, often *= 2.3, p = see(TWIST, p)) {
+    const valley = 1 - Math.abs(2 * noise(...p.map(x => x * often + seed)) - 1);
+    sum -= (valley ** 3 - 0.32) * 0.09 + (noise(...p.map(x => x * often * 1.7 + seed + 9)) - 0.5) * 0.22;
+  }
+  return sum;
+}
+// How dry a place is, leaving out the small differences, and how high snow lies there.
+const drynessAt = (q, g, seed) => (g - SEA) * 1.6 + 0.9 * (wetness(q, seed) - 0.5) + 0.30 * smooth(0.30, 0, Math.abs(Math.abs(q[1]) - 0.42));
+
+// The trees of one patch: for each its place, height, kind, colour, and how dense the forest is.
+function plant(look, side, i, j, middle, at, height, large, slopes) {
+  let luck = ((side * 7919 + i) * 104729 + j * 15485863) % 2147483647 || 1;
+  const random = () => (luck = luck * 48271 % 2147483647) / 2147483647;
+  const many = Math.round(Math.PI / 2 / 2 ** GROVE / 0.0000037), trees = [], bushes = [], s = look.seed, rough = [], COARSE = 8;
+  for (let b = 0; b <= COARSE; b++) for (let a = 0; a <= COARSE; a++) {
+    const k = (1 + b * PATCH / COARSE) * ROW + 1 + a * PATCH / COARSE;
+    rough.push(height[k] > 0 ? drynessAt([at[3 * k], at[3 * k + 1], at[3 * k + 2]], large[k], s) : 1);
+  }
+  const blend = (list, row, x, y, step = 1, c = 0) => {
+    const a = Math.floor(x), b = Math.floor(y), u = x - a, v = y - b, k = (b * row + a) * step + c;
+    return (list[k] * (1 - u) + list[k + step] * u) * (1 - v) + (list[k + row * step] * (1 - u) + list[k + row * step + step] * u) * v;
+  };
+  for (let n = 0; n < many * many; n++) {
+    const x = (n % many + random()) / many, y = (Math.floor(n / many) + random()) / many, chance = random(), kind = random(), tint = random(), size = random();
+    const dry = blend(rough, COARSE + 1, Math.min(x, 0.9999) * COARSE, Math.min(y, 0.9999) * COARSE);
+    if (dry > 0.45) continue;
+    const X = 1 + Math.min(x, 0.9999) * PATCH, Y = 1 + Math.min(y, 0.9999) * PATCH, h = blend(height, ROW, X, Y);
+    if (h < 0.000008) continue;
+    const q = [0, 1, 2].map(c => blend(at, ROW, X, Y, 3, c)), north = Math.abs(q[1]), line = 0.0014 + (0.00015 - 0.0014) * Math.sqrt(north) * north;
+    const t = see(TWIST, q), exact = dry + (noise(...q.map(v => v * 9000 + s)) - 0.5) * 0.24 + (noise(...t.map(v => v * 41000 + s)) - 0.5) * 0.14;
+    const steep = 1 - [0, 1, 2].reduce((sum, c) => sum + blend(slopes, ROW, X, Y, 3, c) * q[c], 0);
+    const fits = smooth(0.95 * line, 0.65 * line, h) * smooth(0.74, 0.62, north) * smooth(0.000008, 0.000014, h) * smooth(0.5, 0.25, steep);
+    const wood = smooth(0.15, 0.03, exact) * fits;
+    if (chance > Math.max(wood, 0.03 * fits * smooth(0.40, 0.2, exact))) continue;
+    // Jungle near the equator, conifers high up and far north, and palms by the sea.
+    const cold = Math.max(smooth(0.38, 0.66, north), smooth(0.25, 0.6, h / line)), warm = smooth(0.36, 0.26, north), one = kind * 97 % 1;
+    const what = h < 0.00003 && warm > 0.5 && kind < 0.5 ? PALM : kind < cold ? PINES[Math.floor(one * 2)] : one < warm ? JUNGLE[Math.floor(kind * 53 % 1 * 4)] : BROAD[Math.floor(kind * 53 % 1 * 3)];
+    const tall = TALL_ * (0.62 + 0.5 * size) * (what === GIANT_TREE ? 1.45 : what === PALM ? 0.8 : 1) * (0.55 + 0.45 * Math.min(1, wood * 1.5));
+    trees.push(...q.map((v, c) => v * (1 + h - 0.0000004) - middle[c]), tall, what + (size * 31 % 1 < 0.5 ? 0 : 0.5), tint, wood, size);
+  }
+  // Bushes and young trees between them: only their crowns, close to the ground.
+  const grown = trees.length / 8;
+  for (let n = 0; n < grown; n++) {
+    const o = 8 * n, tall = TALL_ * (0.20 + 0.25 * random() ** 2);
+    if (trees[o + 6] < 0.3) continue;
+    const up = unit(middle), [u, v] = plane(up), a = random() * 7, far = 0.0000012 + 0.0000014 * random();
+    bushes.push(...[0, 1, 2].map(c => trees[o + c] + (u[c] * Math.cos(a) + v[c] * Math.sin(a)) * far - up[c] * tall * 0.30), tall, BROAD[n % 3] + (random() < 0.5 ? 0 : 0.5), random(), trees[o + 6], random());
+  }
+  if (!trees.length) return null;
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...trees, ...bushes]), gl.STATIC_DRAW);
+  return { buffer, many: trees.length / 8, all: (trees.length + bushes.length) / 8, since: 0, seen: 0 };
 }
 
 let ground = null;                     // the planet that shows its terrain
@@ -762,6 +830,7 @@ function leaveGround() {
 }
 function discard(p) {
   gl.deleteBuffer(p.buffer);
+  if (p.trees) gl.deleteBuffer(p.trees.buffer);
 }
 
 // Choose the patches to draw, and make a few of those that are missing.
@@ -788,6 +857,7 @@ function tend(dt) {
     return p;
   };
   ground.list = [];
+  ground.groves = [];
   let closest = Infinity, changing = false;
   const now = performance.now();
   const visit = p => {
@@ -795,6 +865,12 @@ function tend(dt) {
     // Nothing is lower than the sea, so there it is known exactly what the horizon hides.
     if (turned > horizon || level(look) === 0 && turned > low + Math.acos(1 / (1 + p.peak + p.size * 0.02))) return;
     const gap = Math.hypot(view[0] - p.top[0], view[1] - p.top[1], view[2] - p.top[2]) - p.size * 0.75;
+    if (p.trees && gap < WOODS) {
+      if (p.trees.seen < count - 1) p.trees.since = now;
+      p.trees.seen = count;
+      if (now - p.trees.since < SPROUT && !still.matches) changing = true;
+      ground.groves.push(p);
+    }
     if (p.depth < (p.flat ? 10 : DEEPEST) && gap < SPLIT * p.size) {
       const kids = [];
       for (let k = 0; k < 4; k++) kids.push(get(p.side, p.depth + 1, p.i * 2 + (k & 1), p.j * 2 + (k >> 1), gap / p.size + p.depth * 0.2));
@@ -872,6 +948,7 @@ function drawGround(turning, sun, light, fade) {
       return turned.map(x => { x = x * often + look.seed; return x - 289 * Math.floor(x / 289); });
     }));
     gl.uniform3fv(u('mesh'), p.middle.map(x => { x *= MESH; return x - 50 * Math.floor(x / 50); }));
+    gl.uniform3fv(u('tops_'), p.middle.map(x => { x *= CROWNS; return x - 50 * Math.floor(x / 50); }));
     gl.uniform1f(u('comb'), dot3(p.middle, WIND) * RIPPLES % (2 * Math.PI));
   };
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, grid);
@@ -893,6 +970,33 @@ function drawGround(turning, sun, light, fade) {
   gl.colorMask(false, false, false, false);
   drawAll(depthView, patches);
   gl.colorMask(true, true, true, true);
+  const groves = fade > 0.999 ? ground.groves.filter(inView).sort((a, b) => distance(a) - distance(b)) : [];
+  if (groves.length) {
+    const u = start(treeView);
+    gl.uniform2fv(u('range'), range);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, treePicture);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(u('trees'), 1);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.disableVertexAttribArray(3);
+    gl.bindBuffer(gl.ARRAY_BUFFER, square);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    for (const i of [1, 2]) crowd.vertexAttribDivisorANGLE(i, 1);
+    for (const p of groves) {
+      gl.uniform3fv(u('middle'), p.middle);
+      gl.uniform3fv(u('offset'), p.middle.map((x, i) => x - view[i]));
+      gl.uniform1f(u('grown'), still.matches ? 1 : smooth(0, SPROUT, now - p.trees.since));
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.trees.buffer);
+      for (const i of [1, 2]) gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, 16 * (i - 1));
+      crowd.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, distance(p) < 0.00015 ? p.trees.all : p.trees.many);
+    }
+    for (const i of [1, 2]) crowd.vertexAttribDivisorANGLE(i, 0);
+    gl.enableVertexAttribArray(3);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.enable(gl.BLEND);
+  }
   gl.depthFunc(gl.LEQUAL);
   drawAll(groundView, patches);
   gl.depthFunc(gl.LESS);
@@ -1221,6 +1325,16 @@ const LAND = `
     }
     return sum;
   }
+  const vec3 LEAFY = vec3(1.22, 0.84, 0.50);           // leaves are less bright a green than grass
+  // How much of a place is forest: where it rains, but not on beaches, high up, or near the poles. The same as wooded().
+  float woods(vec3 up, float seed, float g, float h, float damp, float px) {
+    if (h < 0.000008) return 0.0;
+    float north = abs(up.y), line = mix(0.0014, 0.00015, sqrt(north) * north), a = smoothstep(0.6, 0.12, px * 9000.0), b = smoothstep(0.6, 0.12, px * 41000.0);
+    float dryness = (g - ${SEA}) * 1.6 + 0.9 * (damp - 0.5) + 0.30 * smoothstep(0.30, 0.0, abs(north - 0.42));
+    if (a > 0.0) dryness += (noise(up * 9000.0 + seed) - 0.5) * 0.24 * a;
+    if (b > 0.0) dryness += (noise(TURNED * up * 41000.0 + seed) - 0.5) * 0.14 * b;
+    return smoothstep(0.15, 0.03, dryness) * smoothstep(0.95 * line, 0.65 * line, h) * smoothstep(0.74, 0.62, north) * smoothstep(0.000008, 0.000014, h);
+  }
   float ice_(vec3 up, float g) { return smoothstep(0.815, 0.835, abs(up.y) + 0.3 * (g - 0.5) + 0.05 * (noise(up * 23.0) + 0.6 * noise(up * 71.0) + 0.4 * noise(up * 211.0) - 1.0)); }
   // How much of a place is mountain top, by how far it stands out above the land around it.
   float tops(float above) { float blend = length(vec2(0.0002, 1.88 * unseen)); return smoothstep(0.0007 - blend, 0.0007 + blend, above); }
@@ -1237,7 +1351,7 @@ const LAND = `
     c = mix(c, accent, 0.45 * tops(h - (g - 0.5) * 0.005 - (fine - 0.5) * 0.0012));
     return c * clamp(1.0 + 0.22 * (whole ? pit : pits(up, px)).x, 0.55, 1.2);
   }
-  vec3 dry(vec3 high, vec3 accent, float g, float h, float rough, float steep, float ice, float north, float damp, float px) {
+  vec3 dry(vec3 high, vec3 accent, float g, float h, float rough, float steep, float ice, float north, float damp, float wood, float px) {
     float line = mix(0.0014, 0.00015, sqrt(north) * north);      // snow lies lower towards the poles
     // From afar, whole mountains fit in a pixel. Then this is how much of it is white.
     float blend = length(vec2(mix(0.175, 0.45, smoothstep(0.00001, 0.0002, px)) * line, 1.88 * unseen));
@@ -1248,7 +1362,8 @@ const LAND = `
     c = mix(c, vec3(0.20, 0.19, 0.14), 0.7 * smoothstep(0.62, 0.80, north));      // tundra
     c = mix(c, mix(vec3(0.62, 0.53, 0.36), accent, 0.35), smoothstep(0.00001, 0.000005, h + rough * 0.000003) * (1.0 - 0.8 * smoothstep(0.00001, 0.0002, px)))
       * (1.0 - 0.35 * smoothstep(0.0000004, 0.00000005, h));       // a beach
-    c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice));                                  // bare rock
+    c = mix(c, LEAFY * high * (0.43 + 0.2 * rough), wood);
+    c = mix(c, mix(accent, vec3(0.30, 0.28, 0.27), 0.7), steep * (1.0 - ice) * (1.0 - 0.7 * wood));                                  // bare rock
     c = mix(c, vec3(0.88, 0.92, 0.97), smoothstep(1.175 * line - blend, 1.175 * line + blend, h + rough * 0.0001) * (1.0 - 0.75 * steep));     // snow
     return mix(c, vec3(0.85, 0.9, 0.95), ice) * (1.0 + 0.8 * rough);
   }
@@ -1691,7 +1806,8 @@ const BODY_FS = `
       c = rocky(low, high, accent, q, l.x, l.y, l.z, rough, seed, px) * (1.0 + 0.7 * rough);
     } else if (kind < 2.5) {                           // oceans, land and ice caps
       float ice = ice_(q, l.x), wet = clamp(0.5 - l.z / max(px * 0.006, 1e-7), 0.0, 1.0);
-      c = mix(dry(high, accent, l.x, max(l.z, 0.0), rough, 0.0, ice, abs(q.y), damp_(q, seed, px), px), mix(water(low, weedy(sand_(accent, rough), meadows(q, seed, l.z, px)), min(l.z, 0.0)), vec3(0.85, 0.9, 0.95), ice), wet);
+      float wet_ = damp_(q, seed, px);
+      c = mix(dry(high, accent, l.x, max(l.z, 0.0), rough, 0.0, ice, abs(q.y), wet_, woods(q, seed, l.x, l.z, wet_, px), px), mix(water(low, weedy(sand_(accent, rough), meadows(q, seed, l.z, px)), min(l.z, 0.0)), vec3(0.85, 0.9, 0.95), ice), wet);
       open = shade(q, toSun, seed, px);
       lean *= 1.0 - wet;
       shine = wet * (1.0 - ice);
@@ -1935,11 +2051,89 @@ const GROUND_VS = `
     data = vec3(at.w, height, extra);
     gl_Position = onScreen(way);
   }`;
+// A tree that was grown, seen from one of four heights. The colours hold which way each spot faces, and how much light
+// gets to it: below 0.3 that is bark, and above it leaves.
+const SAPLING_VS = `
+  attribute vec4 at, glow; uniform vec2 tile; uniform float tilt; varying vec4 what;
+  void main() {
+    vec3 side = vec3(1.0, 0.0, 0.0), over = vec3(0.0, cos(tilt), -sin(tilt)), to = vec3(0.0, sin(tilt), cos(tilt)), p = at.xyz - vec3(0.0, 0.5, 0.0);
+    what = vec4(dot(glow.xyz, side) * 0.5 + 0.5, dot(glow.xyz, over) * 0.5 + 0.5, at.w, 1.0);
+    gl_Position = vec4((tile + 0.5 + vec2(dot(p, side), dot(p, over)) / ${(2 * ROOM).toFixed(3)}) / vec2(8.0, 4.0) * 2.0 - 1.0, -dot(p, to) * 0.6, 1.0);
+  }`;
+const SAPLING_FS = `precision mediump float; varying vec4 what; void main() { gl_FragColor = what; }`;
+const TREE_VS = `
+  attribute vec2 at; attribute vec4 glow, coarse;      // corner; place and height; kind, colour, how dense the forest is, and luck
+  ${PLACE} uniform vec3 viewer, high; uniform float seed, pixel, grown; ${SOLID} ${AIR} ${LUMP} ${WEATHER}
+  varying vec4 spots, toSun; varying vec3 warm_, thin, blue_, leaf; varying vec3 rest_, fine_;     // fine_: place in the picture, and how much it is blown up
+  // rest_: between two pictures, place in the tree, density
+  void main() {
+    vec3 up = normalize(middle + glow.xyz), way = offset + glow.xyz;
+    float away = length(way), size = glow.w * grown * smoothstep(${WOODS.toFixed(6)}, ${(WOODS * 0.7).toFixed(6)}, away);
+    way += up * size * 0.5;
+    vec3 to = -normalize(way);
+    float over = clamp(dot(to, up), 0.0, 0.9999);
+    vec3 side = normalize(cross(up, to) + vec3(1e-6, 0.0, 0.0));
+    if (dot(to, up) < 0.0) to = normalize(to - up * dot(to, up));
+    vec3 high_ = cross(to, side);
+    vec3 spot = way + (side * at.x + high_ * at.y) * size * ${ROOM.toFixed(3)};
+    float row = asin(over) / 0.5235988, low_ = min(floor(row), 2.0), kind_ = floor(coarse.x), turn_ = fract(coarse.x) > 0.25 ? -1.0 : 1.0;
+    vec2 corner = vec2(at.x * turn_, at.y) * 0.5 + 0.5;
+    spots = vec4((kind_ + corner.x) / 8.0, (low_ + corner.y) / 4.0, (kind_ + corner.x) / 8.0, (low_ + 1.0 + corner.y) / 4.0);
+    rest_ = vec3(row - low_, 0.5 + at.y * ${ROOM.toFixed(3)} * dot(high_, up), coarse.z);
+    float sunny = dot(up, sun);
+    toSun = vec4(dot(sun, side) * turn_, dot(sun, high_), dot(sun, to), dusk(sunny).g);      // and how bright the sky is
+    warm_ = mix(vec3(1.0), light, 0.5) * mix(vec3(smoothstep(-0.1, 0.1, sunny)), dusk(sunny), min(1.0, air.a * 2.0)) * shade(up, sun, seed, 0.0001);
+    // Some are yellower, and some darker. Conifers are the darkest.
+    leaf = vec3(1.22, 0.84, 0.50) * high * mix(0.50, 0.95, coarse.w) * mix(vec3(0.9, 1.0, 1.0), vec3(1.45, 1.10, 0.75), coarse.y * coarse.y) * (kind_ > 3.5 && kind_ < 5.5 ? 0.62 : 1.0);
+    fine_ = vec3((at + kind_ * 2.0 + coarse.w * 9.0) * 128.0, size * ${(2 * ROOM).toFixed(3)} / 256.0 / (away * pixel));
+    vec3 d = normalize(spot);
+    float b = dot(viewer, d);
+    blue_ = haze(viewer - d * b, d, b, b + length(spot), 23.0) * mix(vec3(1.0), light, 0.5);
+    thin = through;
+    gl_Position = onScreen(spot);
+  }`;
+const TREE_FS = `
+  precision highp float;
+  uniform sampler2D trees; uniform float fade; uniform vec4 air; ${SOLID}
+  varying vec4 spots, toSun; varying vec3 warm_, thin, blue_, leaf; varying vec3 rest_, fine_;
+  // A spot in the pictures, without what shines through from the empty space next to it.
+  vec4 look(vec2 off) {
+    vec4 t = mix(texture2D(trees, spots.xy + off), texture2D(trees, spots.zw + off), rest_.x);
+    return vec4(clamp((t.rgb - vec3(0.5, 0.6, 0.6) * (1.0 - t.a)) / max(t.a, 0.05), 0.0, 1.0), t.a);
+  }
+  float barky(float b) { return smoothstep(0.34, 0.24, b); }
+  void main() {
+    // Blown up, the pictures are blurred. Then single leaves are added to them.
+    float much = smoothstep(0.7, 2.0, fine_.z), one = 0.5, two = 0.5;
+    vec2 off = vec2(0.0);
+    vec4 t = look(vec2(0.0));
+    float bark_ = barky(t.b) * step(0.1, t.a);
+    if (much > 0.0) {
+      one = noise(vec3(fine_.xy * 0.55, 3.0)); two = noise(vec3(fine_.yx * vec2(1.3, -1.3), 9.0));
+      off = (vec2(one, noise(vec3(fine_.yx * 0.6, 5.0))) - 0.5) * much * (1.0 - bark_) * vec2(2.6 / 2048.0, 2.6 / 1024.0);
+      vec4 moved = look(off);
+      if (bark_ + barky(moved.b) < 0.5) t = moved;
+    }
+    float solid_ = mix(smoothstep(0.22, 0.60, t.a), smoothstep(0.42, 0.58, t.a + (1.0 - bark_) * (0.5 * one + 0.5 * two - 0.5) * 0.9), much);
+    if (solid_ < 0.1) discard;
+    vec3 n = vec3(t.xy * 2.0 - 1.0, 0.0);
+    n.z = sqrt(max(0.05, 1.0 - dot(n.xy, n.xy)));
+    float leafy = smoothstep(0.24, 0.36, t.b), open = mix(0.6, clamp((t.b - 0.35) / 0.65, 0.0, 1.0), leafy);
+    open *= 1.0 + much * mix((noise(vec3(fine_.xy * vec2(2.2, 0.16), 1.0)) - 0.5) * 1.3, (two + one - 1.0) * 0.9, leafy);
+    // In a dense forest, little light gets down between the trees.
+    float deep_ = mix(1.0, smoothstep(0.05, 0.85, rest_.y), 0.85 * rest_.z), lit = dot(normalize(n), toSun.xyz);
+    vec3 above_ = air.rgb * air.a * toSun.w * 0.3 + vec3(0.045, 0.055, 0.08);
+    vec3 c = mix(vec3(0.24, 0.18, 0.125), leaf, leafy);
+    float sunlight = max(lit, 0.0) * 0.85 + 0.22 * leafy * smoothstep(-0.9, 0.6, lit);   // some of it shines through the leaves
+    c *= warm_ * sunlight * 2.3 * open * deep_ + above_ * (0.15 + 0.6 * open) * mix(0.35, 1.0, deep_);
+    c = c * thin + blue_;
+    gl_FragColor = vec4(sqrt(1.0 - exp(-c * 1.3)), solid_);
+  }`;
 // base: where the middle of the patch is in each of the fine noises.
 const GROUND_FS = `
   precision highp float;
   varying vec3 way, q, slope, near; varying vec3 data;
-  uniform vec3 low, high, accent, mesh, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
+  uniform vec3 low, high, accent, mesh, tops_, base[${GRAINS.length}]; uniform float swell[10]; uniform vec3 viewer; uniform float kind, seed, pixel, fade, time, comb; ${SOLID} ${AIR} const bool whole = false; ${LAND} ${LUMP} ${WEATHER} ${GLINT}
   float px;
   // Directions that share no pattern.
   vec3 heading(int i) { float a = float(i) * 2.4 + 0.7, z = fract(float(i) * 0.618) * 1.4 - 0.7; return vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z)); }
@@ -2015,8 +2209,20 @@ const GROUND_FS = `
       float falls = clamp(length(n - up * dot(n, up)), 0.010, 0.07);
       h += (grain(base[5], 430000.0, turned[5]) + 0.5 * grain(base[6], 2000000.0, turned[6])) * min(falls * 0.000005, 0.0000004) * smoothstep(0.0000016, 0.0, abs(h));
       if (h > 0.0) {
-        c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), damp_(up, seed, px), px);
+        float wet_ = damp_(up, seed, px), wood = woods(up, seed, g, h, wet_, px);
+        c = dry(high, accent, g, h, rough, steep, ice, abs(up.y), wet_, wood, px);
         uneven = mix(0.07, 0.13, steep) * (1.0 - 0.4 * ice);
+        if (wood > 0.0) {                              // the tops of trees from afar, and the dark ground below them from nearby
+          float under = smoothstep(${WOODS.toFixed(6)}, ${(WOODS * 0.55).toFixed(6)}, away), seen = smoothstep(0.34, 0.07, px * ${CROWNS}.0), patch_ = noise(base[3] + turned[3] * 19000.0) - 0.5, crowns = noise(base[5] + turned[5] * 430000.0);
+          if (seen > 0.0 && under < 1.0) {             // round crowns with dark gaps in between, and light on the side of the sun
+            vec3 x = tops_ + near * ${CROWNS}.0 + vec3(2.6, -1.8, 2.2) * noise(base[4] + turned[4] * 90000.0) + vec3(-0.7, 0.9, 0.6) * crowns, flat_ = sun - up * dot(sun, up);
+            float gap = lines(x, 0.0), lit_ = lines(x + 0.16 * flat_, 0.0);
+            c *= 1.0 + wood * (1.0 - under) * seen * (0.30 - 0.85 * gap * gap * gap + 1.3 * (lit_ - gap) + 0.7 * (crowns - 0.5));
+          }
+          c *= 1.0 + wood * (0.5 * patch_ - 0.12);
+          c = mix(c, (vec3(0.030, 0.030, 0.014) + 0.30 * c) * (0.45 + 0.9 * noise(base[6] + turned[6] * 2000000.0)), 0.85 * wood * under);
+          uneven = mix(uneven, 0.16, wood);
+        }
         sandy = max(smoothstep(0.00001, 0.000005, h), 0.8 * ice) * (1.0 - steep);
       } else {
         n = up;
@@ -2811,6 +3017,107 @@ const CLOUD_FS = `
     gl_FragColor = vec4(1.0 - exp(-light * fall * fall * 2.0), 1.0);
   }`;
 
+// Eight trees, one unit high, made of leaves that each face away from the branch they are on.
+function growTrees() {
+  let luck = 20011;
+  const random = (a = 0, b = 1) => a + (b - a) * (luck = luck * 48271 % 2147483647) / 2147483647;
+  const ball = () => { const y = random(-1, 1), a = random(0, 2 * Math.PI), r = Math.sqrt(1 - y * y); return [r * Math.cos(a), y, r * Math.sin(a)]; };
+  let list;
+  const leaf = (p, n, size, light, long = 1.5) => {
+    const u = unit(cross(unit(n.map(x => x + random(-0.7, 0.7))), ball())), v = unit(cross(n, u)), shade = 0.36 + 0.64 * Math.max(0, Math.min(1, light));
+    for (const [a, b] of [[-long, 0], [0, -0.7], [0, 0.7], [long, 0], [0, 0.7], [0, -0.7]]) list.push(...p.map((x, c) => x + (u[c] * a + v[c] * b) * size), shade, ...n);
+  };
+  const branch = (from, to, thick, thin) => {
+    const on = unit(to.map((x, c) => x - from[c])), [u, v] = plane(on);
+    for (let i = 0; i < 7; i++) for (const [k, end] of [[0, 0], [1, 0], [0, 1], [1, 0], [1, 1], [0, 1]]) {
+      const a = (i + k) / 7 * 2 * Math.PI, n = u.map((x, c) => x * Math.cos(a) + v[c] * Math.sin(a)), r = end ? thin : thick;
+      list.push(...(end ? to : from).map((x, c) => x + n[c] * r), 0.16, ...n);
+    }
+  };
+  // A crown of round tufts, each darker below and towards the middle of the tree.
+  const crown = (middle, wide, tall, tufts, size, leaves, thick) => {
+    branch([0, -0.02, 0], [0, middle, 0], thick, thick * 0.6);
+    for (let i = 0; i < tufts; i++) {
+      const way = ball(), out = random(0.45, 1);
+      if (way[1] < -0.35) way[1] *= -0.6;
+      const at = [way[0] * wide * out, middle + way[1] * tall * out, way[2] * wide * out], r = size * random(0.75, 1.25);
+      branch([0, middle - tall * 0.5, 0], at, thick * 0.4, thick * 0.12);
+      for (let k = 0; k < leaves; k++) {
+        const d = ball(), p = at.map((x, c) => x + d[c] * r * random(0.72, 1.08) * (c === 1 ? 0.8 : 1));
+        const from = unit([p[0] / wide, (p[1] - middle) / tall + 0.25, p[2] / wide]), far = Math.hypot(p[0] / wide, (p[1] - middle) / tall, p[2] / wide);
+        leaf(p, unit(d.map((x, c) => x * 0.8 + from[c] * 0.55)), 0.013 * random(0.7, 1.3), 0.12 + 0.42 * (d[1] * 0.5 + 0.5) + 0.42 * Math.min(1, far * 0.85) + random(-0.12, 0.12));
+      }
+    }
+  };
+  const pine = (wide, rows, droop) => {
+    branch([0, -0.02, 0], [0, 0.98, 0], 0.018, 0.002);
+    for (let i = 0; i < rows; i++) {
+      const y = 0.10 + 0.88 * (i / rows) ** 0.95, reach = wide * (1 - y) ** 0.8 * random(0.8, 1.12) + 0.012, arms = 9;
+      for (let k = 0; k < arms; k++) {
+        const a = random(0, 2 * Math.PI), long = reach * random(0.75, 1.1), out = [Math.cos(a), 0, Math.sin(a)];
+        for (let m = 0; m < 22; m++) {
+          const t = random(0.1, 1), side = random(-1, 1) * 0.22 * long * (1.1 - t), p = [out[0] * long * t - out[2] * side, y - droop * long * t * t + random(-0.006, 0.006), out[2] * long * t + out[0] * side];
+          leaf(p, unit([out[0] * 0.75, 0.62 + random(-0.2, 0.2), out[2] * 0.75]), 0.012 * random(0.7, 1.3), 0.05 + 0.85 * t + random(-0.12, 0.12), 2);
+        }
+      }
+    }
+  };
+  const palm = () => {
+    const top = [0.05, 0.80, 0.02];
+    branch([0, -0.02, 0], [0.012, 0.4, 0], 0.018, 0.014); branch([0.012, 0.4, 0], top, 0.014, 0.011);
+    for (let i = 0; i < 13; i++) {
+      const a = i * 2.4, rise = random(0.35, 1.5), long = random(0.34, 0.44), out = [Math.cos(a), 0, Math.sin(a)];
+      for (let k = 0; k < 150; k++) {
+        const t = random(0.04, 1), side = random(-1, 1) * 0.045 * Math.sin(Math.PI * Math.min(1, t * 0.85 + 0.12));
+        leaf([top[0] + out[0] * long * t - out[2] * side, top[1] + long * (rise * t - (0.55 + 0.6 * rise) * t * t) - Math.abs(side) * 0.7, top[2] + out[2] * long * t + out[0] * side],
+          unit([out[0] * 0.5 * t, 0.85, out[2] * 0.5 * t]), 0.008, 0.35 + 0.6 * t + random(-0.12, 0.12), 2.6);
+      }
+    }
+  };
+  const kinds = [() => crown(0.55, 0.30, 0.34, 34, 0.105, 260, 0.015), () => crown(0.56, 0.24, 0.36, 34, 0.095, 260, 0.013), () => crown(0.53, 0.37, 0.33, 42, 0.11, 240, 0.017),
+    () => crown(0.57, 0.39, 0.32, 46, 0.108, 250, 0.015), () => pine(0.25, 46, 0.45), () => pine(0.19, 52, 0.7), () => crown(0.79, 0.42, 0.14, 36, 0.09, 260, 0.014), palm];
+
+  const wide = 256 * 8, high = 256 * 4, view = program(SAPLING_VS, SAPLING_FS), frame = gl.createFramebuffer(), depth = gl.createRenderbuffer(), leaves = gl.createBuffer();
+  treePicture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, treePicture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, wide, high, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, treePicture, 0);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, wide, high);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  gl.viewport(0, 0, wide, high);
+  gl.clearColor(0.5, 0.6, 0.6, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.disable(gl.BLEND);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(view.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, leaves);
+  for (const i of [0, 1]) gl.enableVertexAttribArray(i);
+  kinds.forEach((grow, k) => {
+    list = [];
+    grow();
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(list), gl.STREAM_DRAW);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 16);
+    for (let row = 0; row < 4; row++) {
+      gl.uniform2f(view.u('tile'), k, row);
+      gl.uniform1f(view.u('tilt'), row * Math.PI / 6);
+      gl.drawArrays(gl.TRIANGLES, 0, list.length / 7);
+    }
+  });
+  gl.disableVertexAttribArray(1);
+  gl.disable(gl.DEPTH_TEST);
+  gl.clearColor(0, 0, 0, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.deleteFramebuffer(frame); gl.deleteRenderbuffer(depth); gl.deleteBuffer(leaves); gl.deleteProgram(view.p);
+}
+
 const MAX_BALLS = 6000, balls = new Float32Array(66 * MAX_BALLS);
 let grainView, mistView, ballView, cloudView, ballBuffer, electronBuffer;
 function prepareInside() {
@@ -2824,6 +3131,7 @@ function prepareInside() {
   gl.bufferData(gl.ARRAY_BUFFER, electronDots(), gl.STATIC_DRAW);
 }
 
+let crowd = null, treeView, treePicture;                     // crowd: draws one thing in many places, where the browser can
 let points, haze, skyView, holeView, bodyView, skyShell, gasView, groundView, depthView, ridgeView, blockView, spreadView, beamView, small, grid, square, corners, skyBuffer, liveBuffer, wordBuffer, hazeBuffer;
 let stored = 0;                        // how many settled dots the graphics card already has
 const live = new Float32Array(7 * 24000);
@@ -2913,6 +3221,9 @@ function prepare() {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   });
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  crowd = gl.getExtension('ANGLE_instanced_arrays');
+  if (!gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) crowd = null;       // trees look up how cloudy it is
+  if (crowd) { treeView = program(TREE_VS, TREE_FS); growTrees(); }
   gl.blendFunc(gl.ONE, gl.ONE);
 }
 
